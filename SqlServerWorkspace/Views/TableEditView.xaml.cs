@@ -31,6 +31,11 @@ namespace SqlServerWorkspace.Views
 	{
 		public SqlManager Manager = default!;
 		public string TableName = string.Empty;
+
+		/// <summary>
+		/// Make로 새로 만든 테이블 이름. 트리에서 새 노드를 선택할 때 쓴다.
+		/// </summary>
+		public string CreatedTableName { get; private set; } = string.Empty;
 		private bool isModify = false;
 		private DataTable columnDataTable = new();
 
@@ -38,6 +43,29 @@ namespace SqlServerWorkspace.Views
 		{
 			InitializeComponent();
 			InitializeDataTable();
+			ColumnDataGrid.RowDuplicated += ColumnDataGrid_RowDuplicated;
+		}
+
+		/// <summary>
+		/// 복제한 행은 새 컬럼이다. 숨은 Prev 값(서버의 원래 이름 등)까지 복사되면 그 행의 Save/Delete가
+		/// 원본 컬럼을 바꾸거나 지웠다(Phone을 복제해 Phone2로 고친 행을 지우면 실제 Phone이 지워짐).
+		/// </summary>
+		private void ColumnDataGrid_RowDuplicated(object? sender, DataRow row)
+		{
+			row["NamePrev"] = string.Empty;
+			row["DataTypePrev"] = string.Empty;
+			row["DescriptionPrev"] = string.Empty;
+			row["KeyPrev"] = false;
+			row["NotNullPrev"] = false;
+		}
+
+		/// <summary>
+		/// 같은 서버 컬럼(NamePrev)을 가리키는 다른 행이 있는지. 있으면 어느 행이 그 컬럼인지 알 수 없으므로 저장/삭제하지 않는다.
+		/// </summary>
+		private bool HasOtherRowForSameColumn(DataRowView rowView, string namePrev)
+		{
+			return namePrev.Length > 0 && columnDataTable.DefaultView.Cast<DataRowView>()
+				.Any(x => !ReferenceEquals(x.Row, rowView.Row) && string.Equals(x["NamePrev"]?.ToString(), namePrev, StringComparison.OrdinalIgnoreCase));
 		}
 
 		private void InitializeDataTable()
@@ -129,18 +157,26 @@ namespace SqlServerWorkspace.Views
 
 		private void TextButton_Click(object sender, RoutedEventArgs e)
 		{
-			Clipboard.SetText(Manager.GetNewTableQuery(TableNameTextBox.Text, MakeTableColumnInfo()));
+			Common.SetClipboardText(Manager.GetNewTableQuery(TableNameTextBox.Text, MakeTableColumnInfo()));
 		}
 
 		private void MakeButton_Click(object sender, RoutedEventArgs e)
 		{
-			var result = Manager.MakeTable(TableNameTextBox.Text, MakeTableColumnInfo());
+			var tableName = TableNameTextBox.Text.Trim();
+			if (string.IsNullOrEmpty(tableName))
+			{
+				MessageBox.Show("테이블 이름을 입력하세요.");
+				return;
+			}
+
+			var result = Manager.MakeTable(tableName, MakeTableColumnInfo());
 			if (result != string.Empty)
 			{
 				MessageBox.Show(result);
 				return;
 			}
 
+			CreatedTableName = SqlObjectName.FromDisplayName(tableName).DisplayName;
 			DialogResult = true;
 			Close();
 		}
@@ -179,10 +215,11 @@ namespace SqlServerWorkspace.Views
 			if (sender is not Button button || button.FindParent<DataGridRow>()?.DataContext is not DataRowView rowView)
 				return;
 
-			var row = button.FindParent<DataGridRow>();
 			var isNotNull = rowView["NotNull"] is bool b && b;
-			var name = rowView["Name"]?.ToString() ?? string.Empty;
-			var dataType = rowView["DataType"]?.ToString() ?? string.Empty;
+			var isNotNullPrev = rowView["NotNullPrev"] is bool bp && bp;
+			var name = rowView["Name"]?.ToString()?.Trim() ?? string.Empty;
+			var dataType = rowView["DataType"]?.ToString()?.Trim() ?? string.Empty;
+			var dataTypePrev = rowView["DataTypePrev"]?.ToString() ?? string.Empty;
 
 			if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(dataType))
 			{
@@ -190,25 +227,17 @@ namespace SqlServerWorkspace.Views
 				return;
 			}
 
-			// 현재 체크된 PK 컬럼들
-			List<string> checkedKeyNames = new();
-			foreach (DataRowView item in columnDataTable.DefaultView)
-			{
-				if (item["Key"] is bool isKey && isKey)
-				{
-					var colName = item["Name"]?.ToString() ?? string.Empty;
-					if (!string.IsNullOrWhiteSpace(colName))
-						checkedKeyNames.Add(colName);
-				}
-			}
-
-			var primaryKeyNames = Manager.GetTablePrimaryKeyNames(TableName);
 			var namePrev = rowView["NamePrev"]?.ToString() ?? string.Empty;
 			var description = rowView["Description"]?.ToString() ?? string.Empty;
 			var descriptionPrev = rowView["DescriptionPrev"]?.ToString() ?? string.Empty;
 
+			if (HasOtherRowForSameColumn(rowView, namePrev))
+			{
+				MessageBox.Show($"'{namePrev}' 컬럼을 가리키는 행이 둘 이상입니다. 창을 다시 열어 주세요.");
+				return;
+			}
+
 			string? result = string.Empty;
-			bool isPkChange = !checkedKeyNames.SequenceEqual(primaryKeyNames);
 
 			// 1. 컬럼 추가 / 수정
 			if (namePrev == string.Empty) // 신규 컬럼
@@ -218,34 +247,99 @@ namespace SqlServerWorkspace.Views
 			else // 기존 컬럼 수정
 			{
 				var descriptionToUpdate = description == descriptionPrev ? null : description;
-				result = Manager.ModifyColumn(TableName, namePrev, name, dataType, descriptionToUpdate, isNotNull);
+
+				// 형식이나 NULL 여부가 바뀌었을 때만 ALTER COLUMN을 실행한다(바뀌지 않은 키 컬럼에 ALTER하면 실패할 수 있다).
+				var isTypeChanged = !dataType.Equals(dataTypePrev, StringComparison.OrdinalIgnoreCase) || isNotNull != isNotNullPrev;
+				result = Manager.ModifyColumn(TableName, namePrev, name, isTypeChanged ? dataType : null, descriptionToUpdate, isTypeChanged ? isNotNull : null);
 			}
 
-			// 2. PK 변경이 필요한 경우 → Drop 후 Create
-			if (result == string.Empty && isPkChange)
+			if (result != string.Empty)
 			{
-				result = Manager.SetPrimaryKey(TableName, checkedKeyNames);
+				MessageBox.Show(result);
+				return;
+			}
 
+			// 이 행은 서버에 반영됐다. 이후 비교는 서버의 이름으로 한다.
+			rowView["NamePrev"] = name;
+			rowView["DataTypePrev"] = dataType;
+			rowView["DescriptionPrev"] = description;
+			rowView["NotNullPrev"] = rowView["NotNull"];
+
+			// 2. 기본키 구성이 바뀌었으면 다시 만든다. 이름을 바꾼 뒤에 서버에서 읽어 비교한다.
+			// 예전에는 이름을 바꾸기 전에 읽어서, 키 컬럼 이름만 바꿔도 기본키가 바뀐 것으로 보고 외래키 삭제를 묻고 PK를 다시 만들었다.
+			var checkedKeyNames = GetCheckedKeyColumnNames();
+			var primaryKeyNames = Manager.GetTablePrimaryKeyNames(TableName).ToList();
+
+			// 순서가 아니라 구성으로 비교한다. 예전에는 순서만 달라도 PK를 다시 만들면서
+			// 이 테이블을 참조하는 외래키를 전부 조용히 지웠다.
+			if (IsPrimaryKeyChanged(checkedKeyNames, primaryKeyNames))
+			{
+				var foreignKeys = Manager.GetReferencingForeignKeys(TableName);
+				if (foreignKeys.Count > 0 && !UserPrompt.Confirm(
+					$"기본키를 바꾸려면 이 테이블을 참조하는 외래키 {foreignKeys.Count}개를 삭제해야 합니다. 삭제된 외래키는 다시 만들어지지 않습니다.{Environment.NewLine}{Environment.NewLine}{string.Join(Environment.NewLine, foreignKeys)}{Environment.NewLine}{Environment.NewLine}계속할까요?",
+					"Primary Key"))
+				{
+					// 컬럼 변경은 이미 반영됐다. 키 체크 상태만 서버 상태로 돌린다.
+					ResetKeyChecks(primaryKeyNames);
+					return;
+				}
+
+				// 실패하면 아무것도 바뀌지 않는다(한 트랜잭션). 체크 상태도 서버 상태로 돌린다.
+				result = Manager.SetPrimaryKey(TableName, checkedKeyNames);
 				if (!string.IsNullOrEmpty(result))
 				{
-					MessageBox.Show($"PK 변경 실패: {result}\n\n" +
-									"참고: 다른 테이블에서 이 테이블의 PK를 외래키로 참조하고 있을 수 있습니다.");
+					ResetKeyChecks(primaryKeyNames);
+					MessageBox.Show($"PK 변경 실패: {result}");
+					return;
 				}
 			}
 
-			if (!string.IsNullOrEmpty(result))
+			foreach (DataRowView item in columnDataTable.DefaultView)
 			{
-				MessageBox.Show(result);
+				item["KeyPrev"] = item["Key"];
 			}
-			else
+		}
+
+		/// <summary>
+		/// Key를 체크한 컬럼들의 서버 이름. 아직 저장하지 않은 이름 변경은 서버에 없으므로 원래 이름(NamePrev)을 쓴다.
+		/// </summary>
+		private List<string> GetCheckedKeyColumnNames()
+		{
+			var names = new List<string>();
+			foreach (DataRowView item in columnDataTable.DefaultView)
 			{
-				// 성공 시 Prev 값 업데이트
-				rowView["NamePrev"] = name;
-				rowView["DataTypePrev"] = dataType;
-				rowView["DescriptionPrev"] = description;
-				rowView["KeyPrev"] = rowView["Key"];
-				rowView["NotNullPrev"] = rowView["NotNull"];
+				if (item["Key"] is not true)
+				{
+					continue;
+				}
+
+				var namePrev = item["NamePrev"]?.ToString() ?? string.Empty;
+				var name = namePrev.Length > 0 ? namePrev : item["Name"]?.ToString()?.Trim() ?? string.Empty;
+				if (!string.IsNullOrWhiteSpace(name))
+				{
+					names.Add(name);
+				}
 			}
+			return names;
+		}
+
+		private void ResetKeyChecks(List<string> primaryKeyNames)
+		{
+			foreach (DataRowView item in columnDataTable.DefaultView)
+			{
+				var namePrev = item["NamePrev"]?.ToString() ?? string.Empty;
+				var isKey = namePrev.Length > 0 && primaryKeyNames.Contains(namePrev, StringComparer.OrdinalIgnoreCase);
+				item["Key"] = isKey;
+				item["KeyPrev"] = isKey;
+			}
+		}
+
+		/// <summary>
+		/// 기본키 구성이 바뀌었는지. 순서가 아니라 구성으로 비교한다(컬럼 이름은 대소문자 무시).
+		/// </summary>
+		public static bool IsPrimaryKeyChanged(IEnumerable<string> checkedKeyNames, IEnumerable<string> currentKeyNames)
+		{
+			return !new HashSet<string>(checkedKeyNames, StringComparer.OrdinalIgnoreCase).SetEquals(currentKeyNames);
 		}
 
 		private void ColumnDeleteButton_Click(object sender, RoutedEventArgs e)
@@ -261,20 +355,28 @@ namespace SqlServerWorkspace.Views
 				return;
 			}
 
-			var name = rowView["Name"]?.ToString() ?? string.Empty;
-			var dataType = rowView["DataType"]?.ToString() ?? string.Empty;
+			// 서버에 있는 원래 이름으로 지운다. 예전에는 그리드에서 고친(저장 전) 이름으로 지워서,
+			// Phone2를 Phone으로 고쳐 쓴 행을 지우면 실제 Phone 컬럼이 지워졌다.
+			var namePrev = rowView["NamePrev"]?.ToString() ?? string.Empty;
+			if (namePrev == string.Empty)
+			{
+				// 아직 저장하지 않은 새 컬럼은 그리드에서만 지운다.
+				rowView.Delete();
+				return;
+			}
 
-			if (name == string.Empty || dataType == string.Empty)
+			if (HasOtherRowForSameColumn(rowView, namePrev))
+			{
+				MessageBox.Show($"'{namePrev}' 컬럼을 가리키는 행이 둘 이상입니다. 창을 다시 열어 주세요.");
+				return;
+			}
+
+			if (!UserPrompt.Confirm($"'{namePrev}' 컬럼을 삭제할까요? 컬럼의 데이터도 함께 지워집니다.", "Delete Column"))
 			{
 				return;
 			}
 
-			if (MessageBox.Show("Are you sure you want to delete this?", "Confirm", MessageBoxButton.YesNoCancel) != MessageBoxResult.Yes)
-			{
-				return;
-			}
-
-			var result = Manager.DropColumn(TableName, name);
+			var result = Manager.DropColumn(TableName, namePrev);
 			if (result != string.Empty)
 			{
 				MessageBox.Show(result);
@@ -283,29 +385,6 @@ namespace SqlServerWorkspace.Views
 
 			// DataTable에서 행 제거
 			rowView.Delete();
-		}
-
-		string prev = string.Empty;
-		string prevName = string.Empty;
-		private void ColumnDataGrid_BeginningEdit(object sender, DataGridBeginningEditEventArgs e)
-		{
-			if (e.EditingEventArgs.OriginalSource is TextBlock textBlock)
-			{
-				if (e.Row.DataContext is DataRowView rowView)
-				{
-					prevName = rowView["Name"]?.ToString() ?? string.Empty;
-				}
-
-				prev = textBlock.Text;
-			}
-			else if (e.EditingEventArgs.OriginalSource is Grid)
-			{
-				prev = string.Empty;
-			}
-			else
-			{
-				return;
-			}
 		}
 
 		private void ColumnDataGrid_CellEditEnding(object sender, DataGridCellEditEndingEventArgs e)
@@ -334,12 +413,11 @@ namespace SqlServerWorkspace.Views
 				{
 					var columnName = e.Column.Header.ToString();
 
+					// Prev 값은 불러올 때와 저장에 성공했을 때만 바꾼다(서버의 상태).
+					// 예전에는 편집할 때마다 고치기 전 값을 Prev에 넣어, 새 행의 이름을 두 번 고치면 새 컬럼을 추가하지 않고 없는 컬럼의 이름을 바꾸려 했고,
+					// 비어 있던 설명을 두 번 고쳐 처음 값으로 되돌리면 바뀐 것이 없다고 보고 저장하지 않았다.
 					switch (columnName)
 					{
-						case "Name":
-							if (string.IsNullOrEmpty(rowView["NamePrev"]?.ToString()))
-								rowView["NamePrev"] = prev;
-							break;
 						case "Data Type":
 							string input = textBox.Text.Trim().ToLower();
 							string convertedType = input;
@@ -363,13 +441,6 @@ namespace SqlServerWorkspace.Views
 
 							textBox.Text = convertedType;
 							rowView["DataType"] = convertedType;
-
-							if (string.IsNullOrEmpty(rowView["DataTypePrev"]?.ToString()))
-								rowView["DataTypePrev"] = prev;
-							break;
-						case "Description":
-							if (string.IsNullOrEmpty(rowView["DescriptionPrev"]?.ToString()))
-								rowView["DescriptionPrev"] = prev;
 							break;
 					}
 					Dispatcher.BeginInvoke(new Action(() =>

@@ -1,4 +1,4 @@
-﻿using Microsoft.Data.SqlClient;
+using Microsoft.Data.SqlClient;
 
 using SqlServerWorkspace.DataModels;
 using SqlServerWorkspace.Enums;
@@ -7,54 +7,190 @@ using SqlServerWorkspace.Extensions;
 using System.Data;
 using System.Text;
 using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
 
 namespace SqlServerWorkspace.Data
 {
 	public class SqlManager(AuthenticationType authenticationType, string server)
 	{
+		public const string ApplicationName = "SQL Server Workspace";
+
 		public AuthenticationType AuthenticationType { get; set; } = authenticationType;
+
+		/// <summary>
+		/// 실행 중에만 쓰는 연결 식별자. 시작할 때마다 새로 만들므로 저장하지 않는다.
+		/// </summary>
+		[JsonIgnore]
 		public string Id { get; set; } = string.Empty;
+
 		public string Server { get; set; } = server;
 		public string User { get; set; } = string.Empty;
-		public string Password { get; set; } = string.Empty;
+
+		/// <summary>
+		/// 실행 중에 쓰는 평문 비밀번호. 파일에는 StoredPassword(암호화)로만 남는다.
+		/// 새로 넣으면 풀지 못했던 저장 값은 버린다.
+		/// </summary>
+		[JsonIgnore]
+		public string Password
+		{
+			get => password;
+			set
+			{
+				password = value ?? string.Empty;
+				unreadableStoredPassword = null;
+				IsPasswordUnreadable = false;
+			}
+		}
+		private string password = string.Empty;
+
+		/// <summary>
+		/// 이 PC/계정에서 풀지 못한 저장 값. 비밀번호를 다시 넣기 전까지는 그대로 다시 저장한다.
+		/// 예전에는 빈 문자열로 저장해, 다른 Windows 계정으로 한 번 실행하기만 해도 원래 계정의 비밀번호가 모두 지워졌다.
+		/// </summary>
+		private string? unreadableStoredPassword;
+
+		/// <summary>
+		/// connection.json의 "Password" 값. DPAPI로 암호화해 저장하고, 예전 파일의 평문 값도 읽는다.
+		/// </summary>
+		[JsonPropertyName("Password")]
+		public string StoredPassword
+		{
+			get => unreadableStoredPassword ?? PasswordProtector.Protect(Password);
+			set
+			{
+				Password = PasswordProtector.Unprotect(value, out var failed);
+				if (failed)
+				{
+					unreadableStoredPassword = value;
+					IsPasswordUnreadable = true;
+				}
+				HasLegacyPlainPassword = !string.IsNullOrEmpty(value) && !PasswordProtector.IsProtected(value);
+			}
+		}
+
+		/// <summary>
+		/// 저장된 비밀번호를 이 PC/Windows 계정에서 풀 수 없었는지(다른 PC에서 만든 파일 등).
+		/// </summary>
+		[JsonIgnore]
+		public bool IsPasswordUnreadable { get; private set; }
+
+		/// <summary>
+		/// 예전 형식(평문)으로 저장된 비밀번호를 읽었는지. 읽은 뒤 암호화해 다시 저장한다.
+		/// </summary>
+		[JsonIgnore]
+		public bool HasLegacyPlainPassword { get; private set; }
+
+		/// <summary>
+		/// 연결 설정에 저장된 데이터베이스 목록(쉼표 구분). 비어 있으면 서버의 데이터베이스를 모두 보여준다.
+		/// 예전에는 트리를 탐색하며 이 값을 덮어써서, 연결을 하나 더 추가해 저장하는 순간
+		/// 기존 연결의 설정이 마지막으로 클릭한 DB 하나로 바뀌어 버렸다.
+		/// </summary>
 		public string Database { get; set; } = string.Empty;
+
+		/// <summary>
+		/// 실제로 접속하는 데이터베이스. 설정(Database)과 분리했다.
+		/// DB별 작업은 ForDatabase()로 만든 사본에서만 이 값을 쓴다.
+		/// </summary>
+		[JsonIgnore]
+		public string CurrentDatabase { get; set; } = string.Empty;
 
 		[JsonIgnore]
 		public List<TreeNode> Nodes { get; set; } = [];
 
+		/// <summary>
+		/// 트리의 서버 노드에 보이는 이름. 예전에는 무작위 접미사가 붙은 Id(server_aB3x)가 그대로 보였다.
+		/// </summary>
+		[JsonIgnore]
+		public string DisplayName => AuthenticationType == AuthenticationType.SqlServerAuthentication && !string.IsNullOrEmpty(User)
+			? $"{Server} ({User})"
+			: Server;
+
+		public IReadOnlyList<string> GetConfiguredDatabases()
+		{
+			return Database
+				.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+				.Distinct(StringComparer.OrdinalIgnoreCase)
+				.ToList();
+		}
+
+		/// <summary>
+		/// 같은 서버의 특정 DB로 접속하는 사본.
+		/// 하나의 SqlManager를 트리 전체가 공유하며 Database를 바꿔 쓰던 방식은,
+		/// 다른 DB를 클릭하는 순간 이미 열려 있던 탭의 저장/실행이 엉뚱한 DB로 나가는 문제가 있었다.
+		/// </summary>
+		public SqlManager ForDatabase(string database)
+		{
+			return new SqlManager(AuthenticationType, Server)
+			{
+				Id = Id,
+				User = User,
+				Password = Password,
+				Database = Database,
+				CurrentDatabase = database ?? string.Empty
+			};
+		}
+
 		#region Base SQL Query
+		/// <summary>
+		/// 문자열을 이어 붙이면 비밀번호에 ';'나 '='가 있을 때 접속 문자열이 깨진다. 빌더로 만든다.
+		/// Min Pool Size는 DB마다 유휴 연결을 계속 붙잡아 두므로 쓰지 않는다.
+		/// </summary>
 		public string GetConnectionString()
 		{
-			var _connectionString = string.Empty;
+			var builder = new SqlConnectionStringBuilder
+			{
+				DataSource = Server,
+				ConnectTimeout = 10,
+				Pooling = true,
+				TrustServerCertificate = true,
+				ApplicationName = ApplicationName
+			};
+
 			switch (AuthenticationType)
 			{
 				case AuthenticationType.WindowsAuthentication:
-					_connectionString = $"Data Source={Server};Initial Catalog={Database};Integrated Security=True;Encrypt=False";
+					builder.IntegratedSecurity = true;
+					builder.Encrypt = SqlConnectionEncryptOption.Optional;
 					break;
 
 				case AuthenticationType.SqlServerAuthentication:
-					_connectionString = $"Server={Server};User Id={User};Password={Password};TrustServerCertificate=True;";
-					if (Database != string.Empty)
-					{
-						_connectionString += $"Database={Database};";
-					}
+					builder.UserID = User;
+					builder.Password = Password;
 					break;
 
 				default:
-					break;
+					return string.Empty;
 			}
-			return _connectionString;
+
+			if (!string.IsNullOrEmpty(CurrentDatabase))
+			{
+				builder.InitialCatalog = CurrentDatabase;
+			}
+
+			return builder.ConnectionString;
 		}
 
-		public string Execute(string query)
+		private SqlConnection OpenConnection()
 		{
-			using var connection = new SqlConnection(GetConnectionString());
-			using var command = new SqlCommand(query, connection);
-
+			var connection = new SqlConnection(GetConnectionString());
 			try
 			{
 				connection.Open();
+				return connection;
+			}
+			catch
+			{
+				connection.Dispose();
+				throw;
+			}
+		}
+
+		public string Execute(string query, params SqlParameter[] parameters)
+		{
+			try
+			{
+				using var connection = OpenConnection();
+				using var command = new SqlCommand(query, connection);
+				command.Parameters.AddRange(parameters);
 				command.ExecuteNonQuery();
 
 				return string.Empty;
@@ -65,103 +201,204 @@ namespace SqlServerWorkspace.Data
 			}
 		}
 
-		public DataTable Select(string query)
+		/// <summary>
+		/// GO로 나뉜 스크립트를 한 연결에서 순서대로 실행한다. 실패하면 몇 번째 배치인지 붙여 돌려준다.
+		/// 사용자가 쓴 SQL이므로 시간 제한 없이 실행하고, 취소 토큰으로 멈춘다.
+		/// </summary>
+		public string ExecuteScript(string script, CancellationToken cancellationToken = default)
 		{
-			using var connection = new SqlConnection(GetConnectionString());
-			var command = new SqlCommand(query, connection);
+			return ExecuteBatches(SqlScript.SplitBatches(script), cancellationToken);
+		}
 
+		/// <summary>
+		/// 배치들을 한 연결에서 순서대로 실행한다(편집기 저장은 저장할 배치만 골라 넘긴다).
+		/// </summary>
+		public string ExecuteBatches(IReadOnlyList<string> batches, CancellationToken cancellationToken = default)
+		{
+			if (batches.Count == 0)
+			{
+				return string.Empty;
+			}
+
+			var index = 0;
+			SqlConnection? connection = null;
 			try
 			{
-				connection.Open();
-				var reader = command.ExecuteReader();
+				connection = OpenConnection();
+				for (; index < batches.Count; index++)
+				{
+					cancellationToken.ThrowIfCancellationRequested();
 
-				var dataTable = new DataTable();
-				dataTable.Load(reader);
-				reader.Close();
+					using var command = CreateUserCommand(batches[index], connection);
+					using var registration = cancellationToken.Register(static state => ((SqlCommand)state!).Cancel(), command);
+					command.ExecuteNonQuery();
+				}
 
-				return dataTable;
+				return GetTransactionWarning(RollbackOpenTransactions(connection));
 			}
-			catch
+			catch (Exception ex)
 			{
-				throw;
+				var warning = GetTransactionWarning(RollbackOpenTransactions(connection));
+				var message = cancellationToken.IsCancellationRequested ? CancelledMessage : ex.Message;
+				if (batches.Count > 1 && index < batches.Count)
+				{
+					message = $"[배치 {index + 1}/{batches.Count}] {message}";
+				}
+				return warning.Length > 0 ? $"{message}{Environment.NewLine}{warning}" : message;
+			}
+			finally
+			{
+				connection?.Dispose();
 			}
 		}
 
-		public DataTable Select(string fieldName, string tableName, string condition = "", string order = "")
+		public const string CancelledMessage = "실행을 취소했습니다.";
+
+		public const string OpenTransactionMessage = "실행이 끝났을 때 열려 있던 트랜잭션을 롤백했습니다. 이 도구는 실행할 때마다 연결을 새로 쓰므로 BEGIN TRAN을 쓰면 같은 실행 안에서 COMMIT까지 하세요.";
+
+		public const string TransactionStateUnknownMessage = "실행이 끝났을 때 트랜잭션을 정리하지 못했습니다. 열린 트랜잭션이 있었다면 연결을 닫으면서 서버가 롤백합니다(COMMIT하지 않은 변경은 반영되지 않습니다).";
+
+		/// <summary>
+		/// RollbackOpenTransactions 결과에 맞는 안내. 알릴 것이 없으면 빈 문자열.
+		/// </summary>
+		public static string GetTransactionWarning(int rolledBackTransactionCount) => rolledBackTransactionCount switch
 		{
-			var query = $"SELECT {fieldName} FROM {tableName}";
-			if (condition != string.Empty)
+			> 0 => OpenTransactionMessage,
+			< 0 => TransactionStateUnknownMessage,
+			_ => string.Empty
+		};
+
+		/// <summary>
+		/// 사용자가 쓴 SQL을 실행하는 명령. 기본 30초 제한에 걸려 긴 스크립트가 중간에 끊기던 것을 없앴다(SSMS와 같다). 취소는 토큰으로 한다.
+		/// </summary>
+		internal static SqlCommand CreateUserCommand(string text, SqlConnection connection)
+		{
+			return new SqlCommand(text, connection) { CommandTimeout = 0 };
+		}
+
+		/// <summary>
+		/// 사용자 SQL이 남긴 트랜잭션(BEGIN TRAN 후 COMMIT 없음, 오류로 중단 등)을 되돌린다.
+		/// 그대로 연결을 닫으면 연결 풀에 트랜잭션이 열린 채 남아 잠금을 계속 잡고 있다가, 그 연결이 재사용될 때 조용히 롤백됐다
+		/// (나중에 실행한 COMMIT은 "BEGIN TRANSACTION이 없다"며 실패해 변경이 사라진 것도 알 수 없었다).
+		/// 큰 변경의 롤백은 오래 걸리므로 시간 제한을 두지 않는다.
+		/// </summary>
+		/// <returns>롤백하기 전의 트랜잭션 수준(@@TRANCOUNT). 없었거나 연결이 끊겼으면 0, 정리하지 못했으면 -1.</returns>
+		private static int RollbackOpenTransactions(SqlConnection? connection)
+		{
+			if (connection == null || connection.State != ConnectionState.Open)
 			{
-				query += $" WHERE {condition}";
-			}
-			if (order != string.Empty)
-			{
-				query += $" ORDER BY {order}";
+				return 0;
 			}
 
-			return Select(query);
+			try
+			{
+				using var command = new SqlCommand("DECLARE @count INT = @@TRANCOUNT; IF @count > 0 ROLLBACK; SELECT @count;", connection) { CommandTimeout = 0 };
+				return Convert.ToInt32(command.ExecuteScalar());
+			}
+			catch
+			{
+				// 이 연결이 트랜잭션을 연 채 풀로 돌아가지 않게 풀을 비운다(물리 연결이 닫히면 서버가 롤백한다).
+				SqlConnection.ClearPool(connection);
+				return -1;
+			}
 		}
 
 		public DataTable Select(string query, params SqlParameter[] parameters)
 		{
-			var dataTable = new DataTable();
-
-			using var connection = new SqlConnection(GetConnectionString());
+			using var connection = OpenConnection();
 			using var command = new SqlCommand(query, connection);
+			command.Parameters.AddRange(parameters);
+			using var reader = command.ExecuteReader();
 
-			if (parameters is { Length: > 0 })
-			{
-				command.Parameters.AddRange(parameters);
-			}
-
-			try
-			{
-				connection.Open();
-				using var reader = command.ExecuteReader();
-				dataTable.Load(reader);
-				return dataTable;
-			}
-			catch (SqlException ex)
-			{
-				string msg = $"SQL 오류\nQuery: {query}\nParams: {string.Join(", ", parameters?.Select(p => $"{p.ParameterName}={p.Value ?? "null"}") ?? Array.Empty<string>())}\n{ex.Message}";
-				throw new Exception(msg, ex);
-			}
-			catch (Exception ex)
-			{
-				throw new Exception($"Select 실패\nQuery: {query}\n{ex.Message}", ex);
-			}
+			return ReadTable(reader);
 		}
 
-		public string Insert(string query)
+		public object? Scalar(string query, params SqlParameter[] parameters)
 		{
-			using var connection = new SqlConnection(GetConnectionString());
+			using var connection = OpenConnection();
+			using var command = new SqlCommand(query, connection);
+			command.Parameters.AddRange(parameters);
 
-			try
-			{
-				connection.Open();
-
-				using var command = new SqlCommand(query, connection);
-
-				int rowsAffected = command.ExecuteNonQuery();
-
-				return $"{rowsAffected} Rows Affected";
-			}
-			catch (Exception ex)
-			{
-				return ex.Message;
-			}
+			var result = command.ExecuteScalar();
+			return result == DBNull.Value ? null : result;
 		}
 
-		public string Insert(string tableName, IEnumerable<string> columns, IEnumerable<IEnumerable<string>> values)
-		{
-			var builder = new StringBuilder();
-			foreach (var row in values)
-			{
-				builder.AppendJoin(',', $"({string.Join(',', row)})");
-			}
-			var query = $"INSERT INTO {tableName} ({string.Join(',', columns)}) VALUES {builder}";
+		/// <summary>
+		/// 결과 컬럼 이름을 앱이 지었다는 표시(DataColumn.ExtendedProperties의 키). 이름이 없거나 겹친 컬럼이다.
+		/// 지은 이름(Column2, id_2)이 실제 컬럼 이름과 같을 수 있으므로 이런 컬럼은 테이블 컬럼으로 보지 않는다.
+		/// </summary>
+		public const string GeneratedColumnNameKey = "SqlServerWorkspace.GeneratedName";
 
-			return Insert(query);
+		public static bool IsGeneratedColumnName(DataColumn column) => column.ExtendedProperties.ContainsKey(GeneratedColumnNameKey);
+
+		/// <summary>
+		/// 결과셋 하나를 DataTable로 읽는다. 행은 Unchanged 상태로 들어가므로 이후 편집 내용을 RowState로 구분할 수 있다.
+		/// - 이름이 겹치는 컬럼(SELECT * 조인 등)은 접미사를 붙인다. 예전에는 DataTable이 예외를 던져 결과 전체가 실패했다.
+		/// - geography/hierarchyid 같은 CLR 형식은 형식 어셈블리 없이 읽을 수 없어 바이트로 읽는다. 예전에는 테이블을 아예 열 수 없었다.
+		/// </summary>
+		internal static DataTable ReadTable(SqlDataReader reader)
+		{
+			var table = new DataTable();
+			var isUserDefinedType = new bool[reader.FieldCount];
+			var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+			for (int i = 0; i < reader.FieldCount; i++)
+			{
+				var fieldType = reader.GetFieldType(i);
+				isUserDefinedType[i] = fieldType == null;
+
+				var name = reader.GetName(i);
+				var column = table.Columns.Add(MakeUniqueColumnName(name, i, usedNames), fieldType ?? typeof(byte[]));
+				if (!column.ColumnName.Equals(name, StringComparison.Ordinal))
+				{
+					column.ExtendedProperties[GeneratedColumnNameKey] = true;
+				}
+			}
+
+			var values = new object[reader.FieldCount];
+			table.BeginLoadData();
+			while (reader.Read())
+			{
+				for (int i = 0; i < reader.FieldCount; i++)
+				{
+					if (reader.IsDBNull(i))
+					{
+						values[i] = DBNull.Value;
+					}
+					else if (isUserDefinedType[i])
+					{
+						values[i] = reader.GetSqlBytes(i).Value;
+					}
+					else
+					{
+						values[i] = reader.GetValue(i);
+					}
+				}
+
+				table.LoadDataRow(values, true);
+			}
+			table.EndLoadData();
+
+			return table;
+		}
+
+		private static string MakeUniqueColumnName(string name, int ordinal, HashSet<string> usedNames)
+		{
+			var baseName = string.IsNullOrEmpty(name) ? $"Column{ordinal + 1}" : name;
+			var candidate = baseName;
+			var suffix = 2;
+
+			while (!usedNames.Add(candidate))
+			{
+				candidate = $"{baseName}_{suffix++}";
+			}
+
+			return candidate;
+		}
+
+		private static SqlParameter NameParameter(string parameterName, string value)
+		{
+			return new SqlParameter(parameterName, SqlDbType.NVarChar, 4000) { Value = value };
 		}
 		#endregion
 
@@ -170,301 +407,363 @@ namespace SqlServerWorkspace.Data
 		#region Database
 		public IEnumerable<string> SelectDatabaseNames()
 		{
-			return Select("name", "sys.databases", "", "name").Field("name");
+			return Select("SELECT name FROM sys.databases ORDER BY name").Field("name").ToList();
+		}
+		#endregion
+
+		#region Object Names
+		// 개체 종류별 sys.objects.type. 목록 조회와 캐시(한 번에 조회)가 같은 기준을 쓴다.
+		private const string TableTypes = "'U'";
+		private const string ViewTypes = "'V'";
+		private const string FunctionTypes = "'FN', 'IF', 'TF', 'FS', 'FT'";
+		private const string ProcedureTypes = "'P', 'PC', 'RF', 'X'";
+
+		/// <summary>
+		/// 개체 목록 조회. dbo 개체가 먼저 오고, 같은 스키마 안에서는 서버 정렬 규칙을 따른다.
+		/// 예전에는 INFORMATION_SCHEMA 뷰로 읽었는데, 개체가 수만 개인 DB에서는 카탈로그 뷰(sys.objects)보다 눈에 띄게 느렸다.
+		/// </summary>
+		private static string ObjectNamesQuery(string types, bool withType = false) => $@"
+SELECT {(withType ? "o.type, " : string.Empty)}s.name, o.name
+FROM sys.objects o
+JOIN sys.schemas s ON s.schema_id = o.schema_id
+WHERE o.type IN ({types})
+ORDER BY CASE WHEN s.name = 'dbo' THEN 0 ELSE 1 END, s.name, o.name";
+
+		/// <summary>
+		/// (스키마, 이름)을 표시 이름으로 읽는다. 예전에는 스키마를 무시해서 dbo가 아닌 개체는 목록에만 있고 열 수는 없었다.
+		/// DataTable을 거치지 않고 바로 읽는다(수만 행).
+		/// </summary>
+		private List<string> SelectObjectNames(string types)
+		{
+			using var connection = OpenConnection();
+			using var command = new SqlCommand(ObjectNamesQuery(types), connection);
+			using var reader = command.ExecuteReader();
+
+			var names = new List<string>();
+			while (reader.Read())
+			{
+				names.Add(SqlObjectName.Display(reader.GetString(0), reader.GetString(1)));
+			}
+
+			return names;
+		}
+
+		public IEnumerable<string> SelectTableNames() => SelectObjectNames(TableTypes);
+
+		// 예전에는 ORDER BY가 없어 뷰 목록 순서가 들쭉날쭉했다.
+		public IEnumerable<string> SelectViewNames() => SelectObjectNames(ViewTypes);
+
+		public IEnumerable<string> SelectFunctionNames() => SelectObjectNames(FunctionTypes);
+
+		public IEnumerable<string> SelectProcedureNames() => SelectObjectNames(ProcedureTypes);
+
+		/// <summary>
+		/// 네 종류의 개체 이름을 한 번에 읽는다(자동완성/참조 분석/Quick Open 캐시). 예전에는 네 번 왕복했다.
+		/// </summary>
+		public ObjectNames SelectAllObjectNames()
+		{
+			using var connection = OpenConnection();
+			using var command = new SqlCommand(ObjectNamesQuery($"{TableTypes}, {ViewTypes}, {FunctionTypes}, {ProcedureTypes}", withType: true), connection);
+			using var reader = command.ExecuteReader();
+
+			List<string> tables = [];
+			List<string> views = [];
+			List<string> functions = [];
+			List<string> procedures = [];
+			while (reader.Read())
+			{
+				var name = SqlObjectName.Display(reader.GetString(1), reader.GetString(2));
+				switch (reader.GetString(0).Trim())
+				{
+					case "U":
+						tables.Add(name);
+						break;
+					case "V":
+						views.Add(name);
+						break;
+					case "P" or "PC" or "RF" or "X":
+						procedures.Add(name);
+						break;
+					default:
+						functions.Add(name);
+						break;
+				}
+			}
+
+			return new ObjectNames { Tables = tables, Views = views, Functions = functions, Procedures = procedures };
 		}
 		#endregion
 
 		#region Table
 
 		#region Transaction
-		public string TableTransaction(string tableName, DataTable originalTable, DataTable modifiedTable)
+		/// <summary>
+		/// 그리드에서 바뀐 행만 반영한다. 행 상태(RowState)로 추가/수정/삭제를 구분하고, 수정/삭제는 원래 키 값으로 찾는다.
+		/// 예전 방식(조회 시점 사본과 키 비교)은 저장 후에도 사본을 갱신하지 않아 Save를 두 번 누르면 추가한 행이 또 들어갔고,
+		/// 계산 컬럼/rowversion까지 넣으려다 저장 자체가 실패했다.
+		/// </summary>
+		public TableSaveResult SaveTableChanges(TableInfo table, DataTable data)
 		{
-			var table = GetTableInfo(tableName);
-			var primaryKeyNames = GetTablePrimaryKeyNames(tableName);
-			var columnNames = table.Columns.Select(x => x.Name);
-			var nonKeyColumnNames = columnNames.Except(primaryKeyNames);
-			var columnNameSequence = string.Join(',', columnNames);
-			var sourceColumnNameSequence = string.Join(',', columnNames.Select(x => $"source.{x}"));
-			var updateSetNonKeyColumnNames = string.Join(',', nonKeyColumnNames.Select(x => $"target.{x} = source.{x}"));
-			//var updateSetCompareNonKeyColumnNames = string.Join(" or ", nonKeyColumnNames.Select(x => $"target.{x} <> source.{x}"));
-			var updateSetCompareNonKeyColumnNames = string.Join(" or ", nonKeyColumnNames.Select(x => $"(target.{x} <> source.{x} or (target.{x} is null and source.{x} is not null) or (target.{x} is not null and source.{x} is null))"));
-			var targetPrimaryKeyNames = string.Join(" and ", primaryKeyNames.Select(x => $"target.{x} = source.{x}"));
-
-			const int batchSize = 40;
-
-			using var connection = new SqlConnection(GetConnectionString());
-			connection.Open();
-			using var transaction = connection.BeginTransaction();
-
-
-			//var mergeQuery = new StringBuilder();
-			//mergeQuery.AppendLine($"MERGE INTO {tableName} AS target");
-			//mergeQuery.AppendLine("USING (VALUES");
-
-			//for (int i = 0; i < modifiedTable.Rows.Count; i++)
-			//{
-			//	mergeQuery.Append('(');
-			//	for (int j = 0; j < columnNames.Count(); j++)
-			//	{
-			//		mergeQuery.Append($"@{columnNames.ElementAt(j)}{i}");
-			//		if (j < columnNames.Count() - 1)
-			//			mergeQuery.Append(',');
-			//	}
-			//	mergeQuery.Append(')');
-			//	if (i < modifiedTable.Rows.Count - 1)
-			//		mergeQuery.Append(',');
-			//}
-
-			//mergeQuery.AppendLine($") AS source ({columnNameSequence})");
-			//mergeQuery.AppendLine($"ON {targetPrimaryKeyNames}");
-			//mergeQuery.AppendLine($"WHEN MATCHED AND ({updateSetCompareNonKeyColumnNames}) THEN");
-			//mergeQuery.AppendLine($"UPDATE SET {updateSetNonKeyColumnNames}");
-			//mergeQuery.AppendLine("WHEN NOT MATCHED BY target THEN");
-			//mergeQuery.AppendLine($"INSERT ({columnNameSequence})");
-			//mergeQuery.AppendLine($"VALUES ({sourceColumnNameSequence})");
-			//mergeQuery.AppendLine("WHEN NOT MATCHED BY source THEN");
-			//mergeQuery.AppendLine("DELETE;");
-
-			//using var connection = new SqlConnection(GetConnectionString());
-			//connection.Open();
-			//using var transaction = connection.BeginTransaction();
-
-			try
+			if (!table.Exists)
 			{
-				for (int batchStart = 0; batchStart < modifiedTable.Rows.Count; batchStart += batchSize)
+				return TableSaveResult.Fail("테이블 정보를 찾을 수 없습니다.");
+			}
+
+			var keyColumns = table.KeyColumns.ToList();
+			if (keyColumns.Count == 0)
+			{
+				return TableSaveResult.Fail("기본키가 없는 테이블은 저장할 수 없습니다.");
+			}
+
+			var mappedColumns = new List<(TableColumnInfo Column, DataColumn DataColumn)>();
+			foreach (DataColumn dataColumn in data.Columns)
+			{
+				if (IsGeneratedColumnName(dataColumn))
 				{
-					int batchEnd = Math.Min(batchStart + batchSize, modifiedTable.Rows.Count);
-					var batchTable = modifiedTable.AsEnumerable().Skip(batchStart).Take(batchEnd - batchStart).CopyToDataTable();
-
-					var mergeQuery = new StringBuilder();
-					mergeQuery.AppendLine($"MERGE INTO {tableName} AS target");
-					mergeQuery.AppendLine("USING (VALUES");
-
-					for (int i = 0; i < batchTable.Rows.Count; i++)
-					{
-						mergeQuery.Append('(');
-						for (int j = 0; j < columnNames.Count(); j++)
-						{
-							mergeQuery.Append($"@{columnNames.ElementAt(j)}{i}");
-							if (j < columnNames.Count() - 1)
-								mergeQuery.Append(',');
-						}
-						mergeQuery.Append(')');
-						if (i < batchTable.Rows.Count - 1)
-							mergeQuery.Append(',');
-					}
-
-					mergeQuery.AppendLine($") AS source ({columnNameSequence})");
-					mergeQuery.AppendLine($"ON {targetPrimaryKeyNames}");
-					mergeQuery.AppendLine($"WHEN MATCHED AND ({updateSetCompareNonKeyColumnNames}) THEN");
-					mergeQuery.AppendLine($"UPDATE SET {updateSetNonKeyColumnNames}");
-					mergeQuery.AppendLine("WHEN NOT MATCHED BY target THEN");
-					mergeQuery.AppendLine($"INSERT ({columnNameSequence})");
-					mergeQuery.AppendLine($"VALUES ({sourceColumnNameSequence})");
-					mergeQuery.AppendLine("WHEN NOT MATCHED BY source THEN");
-					mergeQuery.AppendLine("DELETE;");
-
-					using var cmd = new SqlCommand(mergeQuery.ToString(), connection, transaction);
-					for (int i = 0; i < batchTable.Rows.Count; i++)
-					{
-						foreach (var columnName in columnNames)
-						{
-							var value = batchTable.Rows[i][columnName];
-							var column = table.GetColumn(columnName);
-							if (column.TrueType == SqlDbType.Binary ||
-								column.TrueType == SqlDbType.Image ||
-								column.TrueType == SqlDbType.Timestamp ||
-								column.TrueType == SqlDbType.VarBinary
-								) // Array of byte type
-							{
-								cmd.Parameters.Add(new SqlParameter($"@{columnName}{i}", SqlDbType.VarBinary) { Value = (byte[])value });
-							}
-							//else if (table.Columns[columnName].DataType == typeof(string) && table.Columns[columnName].MaxLength == -1) // nvarchar(max)
-							//{
-							//	cmd.Parameters.Add(new SqlParameter($"@{columnName}{i}", SqlDbType.NVarChar, -1) { Value = value });
-							//}
-							else
-							{
-								cmd.Parameters.AddWithValue($"@{columnName}{i}", value == DBNull.Value ? DBNull.Value : value);
-							}
-						}
-					}
-
-					cmd.ExecuteNonQuery();
+					return TableSaveResult.Fail($"'{dataColumn.ColumnName}'은(는) 이름이 없거나 겹친 결과 컬럼에 붙인 이름이라 저장할 수 없습니다.");
 				}
-				//	using (var cmd = new SqlCommand(mergeQuery.ToString(), connection, transaction))
-				//{
-				//	for (int i = 0; i < modifiedTable.Rows.Count; i++)
-				//	{
-				//		foreach (var columnName in columnNames)
-				//		{
-				//			var value = modifiedTable.Rows[i][columnName];
-				//			cmd.Parameters.AddWithValue($"@{columnName}{i}", value == DBNull.Value ? DBNull.Value : value);
-				//		}
-				//	}
 
-				//	cmd.ExecuteNonQuery();
-				//}
-
-				transaction.Commit();
-				return string.Empty;
+				var column = table.FindColumn(dataColumn.ColumnName);
+				if (column == null)
+				{
+					return TableSaveResult.Fail($"'{dataColumn.ColumnName}'은(는) {table.Name} 테이블의 컬럼이 아닙니다. 조인이나 별칭이 섞인 결과는 저장할 수 없습니다.");
+				}
+				mappedColumns.Add((column, dataColumn));
 			}
-			catch (Exception ex)
+
+			foreach (var keyColumn in keyColumns)
 			{
-				transaction.Rollback();
-				return ex.Message;
+				if (!mappedColumns.Any(x => x.Column == keyColumn))
+				{
+					return TableSaveResult.Fail($"기본키 컬럼 '{keyColumn.Name}'이(가) 조회 결과에 없어 저장할 수 없습니다.");
+				}
 			}
-		}
 
-		public string TableTransactionV2(string tableName, DataTable originalTable, DataTable modifiedTable)
-		{
-			var table = GetTableInfo(tableName);
-			var primaryKeyNames = GetTablePrimaryKeyNames(tableName);
+			var changedRows = data.Rows.Cast<DataRow>()
+				.Where(x => x.RowState is DataRowState.Added or DataRowState.Modified or DataRowState.Deleted)
+				.ToList();
 
-			var allColumns = table.Columns.ToList();
+			if (changedRows.Count == 0)
+			{
+				return TableSaveResult.Ok(0, 0, 0);
+			}
 
-			var insertTargetColumns = allColumns.Where(x => !x.IsIdentity).ToList();
-			var insertColumnNames = string.Join(",", insertTargetColumns.Select(x => x.Name));
-			var insertParameterNames = string.Join(",", insertTargetColumns.Select(x => $"@{x.Name}"));
-
-			var nonKeyColumnNames = allColumns.Select(x => x.Name).Except(primaryKeyNames).ToList();
-			var primaryKeyCondition = string.Join(" AND ", primaryKeyNames.Select(x => $"{x} = @{x}"));
-
-			using var connection = new SqlConnection(GetConnectionString());
-			connection.Open();
-			using var transaction = connection.BeginTransaction();
+			var tableName = table.ObjectName.Quoted;
+			var keyMappings = mappedColumns.Where(x => x.Column.IsKey).ToList();
 
 			int insertCount = 0;
 			int updateCount = 0;
 			int deleteCount = 0;
 
+			using var connection = OpenConnection();
+			using var transaction = connection.BeginTransaction();
+
 			try
 			{
-				// 1. INSERT
-				foreach (DataRow modifiedRow in modifiedTable.Rows)
+				foreach (var row in changedRows)
 				{
-					var primaryKeyFilter = string.Join(" AND ", primaryKeyNames.Select(key => $"{key} = '{modifiedRow[key]}'"));
-					var foundRows = originalTable.Select(primaryKeyFilter);
-
-					if (foundRows.Length == 0)
+					switch (row.RowState)
 					{
-						var insertQuery = new StringBuilder();
-						insertQuery.AppendLine($"INSERT INTO {tableName} ({insertColumnNames})");
-						insertQuery.AppendLine($"VALUES ({insertParameterNames})");
-
-						using var cmd = new SqlCommand(insertQuery.ToString(), connection, transaction);
-
-						// Identity가 아닌 컬럼만 파라미터 추가
-						foreach (var column in insertTargetColumns)
-						{
-							var value = modifiedRow[column.Name];
-							if (column.TrueType == SqlDbType.Binary || column.TrueType == SqlDbType.Image ||
-								column.TrueType == SqlDbType.Timestamp || column.TrueType == SqlDbType.VarBinary ||
-								column.TrueType == SqlDbType.NVarChar)
+						case DataRowState.Added:
 							{
-								cmd.Parameters.Add(new SqlParameter($"@{column.Name}", column.TrueType) { Value = value ?? DBNull.Value });
-							}
-							else
-							{
-								cmd.Parameters.Add(new SqlParameter($"@{column.Name}", value ?? DBNull.Value));
-							}
-						}
+								// 값을 비워 둔 컬럼은 빼서 DEFAULT 제약이 적용되게 한다.
+								var columns = mappedColumns.Where(x => x.Column.IsWritable && row[x.DataColumn] is not DBNull).ToList();
 
-						cmd.ExecuteNonQuery();
-						insertCount++;
-					}
-				}
-
-				// 2. UPDATE (수정 시에는 Identity 컬럼이 WHERE절의 PK로 쓰일 수 있으므로 그대로 둡니다)
-				foreach (DataRow modifiedRow in modifiedTable.Rows)
-				{
-					var primaryKeyFilter = string.Join(" AND ", primaryKeyNames.Select(key => $"{key} = '{modifiedRow[key]}'"));
-					var foundRows = originalTable.Select(primaryKeyFilter);
-
-					if (foundRows.Length == 1)
-					{
-						var originalRow = foundRows[0];
-						var isModified = nonKeyColumnNames.Any(col => !Equals(originalRow[col], modifiedRow[col]));
-
-						if (isModified)
-						{
-							var updateQuery = new StringBuilder();
-							var updateSet = string.Join(", ", nonKeyColumnNames.Select(x => $"{x} = @{x}"));
-							updateQuery.AppendLine($"UPDATE {tableName} SET {updateSet}");
-							updateQuery.AppendLine($"WHERE {primaryKeyCondition}");
-
-							using var cmd = new SqlCommand(updateQuery.ToString(), connection, transaction);
-
-							// UPDATE는 WHERE절 때문에 모든 컬럼 정보를 파라미터로 넘김
-							foreach (var column in allColumns)
-							{
-								var value = modifiedRow[column.Name];
-								if (column.TrueType == SqlDbType.Binary || column.TrueType == SqlDbType.Image ||
-									column.TrueType == SqlDbType.Timestamp || column.TrueType == SqlDbType.VarBinary ||
-									column.TrueType == SqlDbType.NVarChar)
+								using var command = new SqlCommand { Connection = connection, Transaction = transaction };
+								if (columns.Count == 0)
 								{
-									cmd.Parameters.Add(new SqlParameter($"@{column.Name}", column.TrueType) { Value = value ?? DBNull.Value });
+									command.CommandText = $"INSERT INTO {tableName} DEFAULT VALUES";
 								}
 								else
 								{
-									cmd.Parameters.Add(new SqlParameter($"@{column.Name}", value ?? DBNull.Value));
+									var names = string.Join(", ", columns.Select(x => SqlObjectName.Quote(x.Column.Name)));
+									var values = string.Join(", ", columns.Select((_, i) => $"@v{i}"));
+									command.CommandText = $"INSERT INTO {tableName} ({names}) VALUES ({values})";
+									for (int i = 0; i < columns.Count; i++)
+									{
+										command.Parameters.Add(CreateParameter($"@v{i}", columns[i].Column, row[columns[i].DataColumn]));
+									}
 								}
+
+								command.ExecuteNonQuery();
+								insertCount++;
 							}
+							break;
 
-							cmd.ExecuteNonQuery();
-							updateCount++;
-						}
-					}
-				}
+						case DataRowState.Modified:
+							{
+								var columns = mappedColumns
+									.Where(x => x.Column.IsWritable && !ValueEquals(row[x.DataColumn, DataRowVersion.Original], row[x.DataColumn, DataRowVersion.Current]))
+									.ToList();
 
-				// 3. DELETE (기존과 동일)
-				foreach (DataRow originalRow in originalTable.Rows)
-				{
-					var primaryKeyFilter = string.Join(" AND ", primaryKeyNames.Select(key => $"{key} = '{originalRow[key]}'"));
-					var foundRows = modifiedTable.Select(primaryKeyFilter);
+								if (columns.Count == 0)
+								{
+									continue;
+								}
 
-					if (foundRows.Length == 0)
-					{
-						var deleteQuery = new StringBuilder();
-						deleteQuery.AppendLine($"DELETE FROM {tableName} WHERE {primaryKeyCondition}");
+								using var command = new SqlCommand { Connection = connection, Transaction = transaction };
+								var setClause = string.Join(", ", columns.Select((x, i) => $"{SqlObjectName.Quote(x.Column.Name)} = @v{i}"));
+								for (int i = 0; i < columns.Count; i++)
+								{
+									command.Parameters.Add(CreateParameter($"@v{i}", columns[i].Column, row[columns[i].DataColumn, DataRowVersion.Current]));
+								}
 
-						using var cmd = new SqlCommand(deleteQuery.ToString(), connection, transaction);
-						foreach (var primaryKey in primaryKeyNames)
-						{
-							cmd.Parameters.AddWithValue($"@{primaryKey}", originalRow[primaryKey]);
-						}
+								command.CommandText = $"UPDATE {tableName} SET {setClause} WHERE {BuildKeyCondition(command, keyMappings, row)}";
 
-						cmd.ExecuteNonQuery();
-						deleteCount++;
+								// 다른 사람이 키를 바꾸거나 지운 행이면 수정이 조용히 사라지므로 전체를 되돌린다.
+								// NOCOUNT가 켜진 서버에서는 -1이 오므로 0일 때만 판단한다.
+								if (command.ExecuteNonQuery() == 0)
+								{
+									transaction.Rollback();
+									return TableSaveResult.Fail($"수정할 행을 찾지 못했습니다(다른 곳에서 바뀌었거나 지워진 행). 다시 조회한 뒤 저장하세요. 키: {DescribeKey(keyMappings, row)}");
+								}
+								updateCount++;
+							}
+							break;
+
+						case DataRowState.Deleted:
+							{
+								using var command = new SqlCommand { Connection = connection, Transaction = transaction };
+								command.CommandText = $"DELETE FROM {tableName} WHERE {BuildKeyCondition(command, keyMappings, row)}";
+								command.ExecuteNonQuery();
+								deleteCount++;
+							}
+							break;
 					}
 				}
 
 				transaction.Commit();
-				return $"I: {insertCount}, U: {updateCount}, D: {deleteCount}";
+				return TableSaveResult.Ok(insertCount, updateCount, deleteCount);
 			}
 			catch (Exception ex)
 			{
-				transaction.Rollback();
-				return ex.Message;
+				try
+				{
+					transaction.Rollback();
+				}
+				catch
+				{
+					// 연결이 끊긴 경우 롤백도 실패할 수 있다. 원래 오류를 보여준다.
+				}
+
+				return TableSaveResult.Fail(ex.Message);
 			}
 		}
 
+		/// <summary>
+		/// 원래 키 값으로 행을 찾는 WHERE 절. 수정 중에 키 컬럼을 바꿔도 원래 행을 찾는다.
+		/// </summary>
+		private static string BuildKeyCondition(SqlCommand command, List<(TableColumnInfo Column, DataColumn DataColumn)> keyMappings, DataRow row)
+		{
+			var conditions = new List<string>(keyMappings.Count);
+			for (int i = 0; i < keyMappings.Count; i++)
+			{
+				var (column, dataColumn) = keyMappings[i];
+				var original = row[dataColumn, DataRowVersion.Original];
+				if (original is DBNull)
+				{
+					conditions.Add($"{SqlObjectName.Quote(column.Name)} IS NULL");
+					continue;
+				}
+
+				command.Parameters.Add(CreateParameter($"@k{i}", column, original));
+				conditions.Add($"{SqlObjectName.Quote(column.Name)} = @k{i}");
+			}
+			return string.Join(" AND ", conditions);
+		}
+
+		private static string DescribeKey(List<(TableColumnInfo Column, DataColumn DataColumn)> keyMappings, DataRow row)
+		{
+			return string.Join(", ", keyMappings.Select(x => $"{x.Column.Name}={row[x.DataColumn, DataRowVersion.Original]}"));
+		}
+
+		/// <summary>
+		/// 값이 NULL이어도 형식이 정해지도록 파라미터 형식을 지정한다. 형식 없는 NULL은 varbinary 컬럼 등에서 변환 오류가 난다.
+		/// 문자열은 컬럼 정렬 규칙으로 서버가 변환하도록 NVarChar로 보낸다(클라이언트 코드 페이지 문제 방지).
+		/// 크기는 지정하지 않는다. 지정하면 긴 값이 조용히 잘린다.
+		/// </summary>
+		internal static SqlParameter CreateParameter(string name, TableColumnInfo column, object value)
+		{
+			var parameter = new SqlParameter(name, value ?? DBNull.Value);
+
+			switch (column.TrueType)
+			{
+				case SqlDbType.Binary:
+				case SqlDbType.VarBinary:
+				case SqlDbType.Image:
+				case SqlDbType.Timestamp:
+					parameter.SqlDbType = SqlDbType.VarBinary;
+					break;
+
+				case SqlDbType.Char:
+				case SqlDbType.VarChar:
+				case SqlDbType.Text:
+				case SqlDbType.NChar:
+				case SqlDbType.NVarChar:
+				case SqlDbType.NText:
+				case SqlDbType.Xml:
+					parameter.SqlDbType = SqlDbType.NVarChar;
+					break;
+
+				case SqlDbType.BigInt:
+				case SqlDbType.Bit:
+				case SqlDbType.DateTime:
+				case SqlDbType.Decimal:
+				case SqlDbType.Float:
+				case SqlDbType.Int:
+				case SqlDbType.Money:
+				case SqlDbType.Real:
+				case SqlDbType.UniqueIdentifier:
+				case SqlDbType.SmallDateTime:
+				case SqlDbType.SmallInt:
+				case SqlDbType.SmallMoney:
+				case SqlDbType.TinyInt:
+				case SqlDbType.Date:
+				case SqlDbType.Time:
+				case SqlDbType.DateTime2:
+				case SqlDbType.DateTimeOffset:
+					parameter.SqlDbType = column.TrueType;
+					break;
+
+				default:
+					break;
+			}
+
+			return parameter;
+		}
+
+		private static bool ValueEquals(object original, object current)
+		{
+			if (original is byte[] originalBytes && current is byte[] currentBytes)
+			{
+				return originalBytes.AsSpan().SequenceEqual(currentBytes);
+			}
+
+			return Equals(original, current);
+		}
 		#endregion
 
 		public string GetNewTableQuery(string tableName, IEnumerable<TableColumnInfo> columns)
 		{
+			var name = SqlObjectName.FromDisplayName(tableName);
+			var columnList = columns.ToList();
+
 			var builder = new StringBuilder();
-			builder.AppendLine($"CREATE TABLE {tableName} (");
-			var columnStrings = columns.Select(x => $"{x.Name} {x.TypeString} {(x.IsNotNull ? "NOT NULL" : "NULL")}");
+			builder.AppendLine($"CREATE TABLE {name.Quoted} (");
+			var columnStrings = columnList.Select(x => $"{SqlObjectName.Quote(x.Name)} {x.TypeString} {(x.IsNotNull ? "NOT NULL" : "NULL")}");
 			builder.AppendLine(string.Join("," + Environment.NewLine, columnStrings));
 			builder.AppendLine($")");
-			builder.AppendLine();
-			builder.AppendLine($"ALTER TABLE {tableName}");
-			builder.AppendLine($"ADD CONSTRAINT XPK_{tableName} PRIMARY KEY NONCLUSTERED (");
-			var keyColumns = columns.Where(x => x.IsKey);
-			var keyColumnStrings = keyColumns.Select(x => $"{x.Name} ASC");
-			builder.AppendLine(string.Join("," + Environment.NewLine, keyColumnStrings));
-			builder.AppendLine($")");
+
+			// 키 컬럼이 없을 때 빈 PRIMARY KEY ()를 만들면 구문 오류로 테이블 생성 자체가 실패했다.
+			var keyColumns = columnList.Where(x => x.IsKey).ToList();
+			if (keyColumns.Count > 0)
+			{
+				builder.AppendLine();
+				builder.AppendLine($"ALTER TABLE {name.Quoted}");
+				builder.AppendLine($"ADD CONSTRAINT {SqlObjectName.Quote($"XPK_{name.Name}")} PRIMARY KEY NONCLUSTERED (");
+				builder.AppendLine(string.Join("," + Environment.NewLine, keyColumns.Select(x => $"{SqlObjectName.Quote(x.Name)} ASC")));
+				builder.AppendLine($")");
+			}
 
 			return builder.ToString();
 		}
@@ -473,19 +772,24 @@ namespace SqlServerWorkspace.Data
 		{
 			try
 			{
-				var result = Execute(GetNewTableQuery(tableName, columns));
+				var columnList = columns.ToList();
+				var result = Execute(GetNewTableQuery(tableName, columnList));
 
 				if (result != string.Empty)
 				{
 					return result;
 				}
 
-				foreach (var column in columns)
+				foreach (var column in columnList.Where(x => !string.IsNullOrEmpty(x.Description)))
 				{
-					SetDescription(tableName, column.Name, column.Description);
+					result = SetDescription(tableName, column.Name, column.Description);
+					if (result != string.Empty)
+					{
+						return result;
+					}
 				}
 
-				return result;
+				return string.Empty;
 			}
 			catch (Exception ex)
 			{
@@ -493,158 +797,137 @@ namespace SqlServerWorkspace.Data
 			}
 		}
 
-		public IEnumerable<string> SelectTableNames()
-		{
-			return Select("table_name", "INFORMATION_SCHEMA.TABLES", "TABLE_TYPE = 'BASE TABLE'", "table_name").Field("table_name");
-		}
-
 		public TableInfo GetTableInfo(string tableName)
 		{
-			using var connection = new SqlConnection(GetConnectionString());
-
-			// COLUMNPROPERTY를 사용하여 Identity 여부를 추가로 조회합니다.
-			string query = $@"
-        SELECT 
-            TABLE_NAME, TABLE_CATALOG, TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE, 
-            CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, IS_NULLABLE,
-            COLUMNPROPERTY(OBJECT_ID(TABLE_SCHEMA + '.' + TABLE_NAME), COLUMN_NAME, 'IsIdentity') AS IS_IDENTITY
-        FROM INFORMATION_SCHEMA.COLUMNS 
-        WHERE TABLE_NAME = '{tableName}'";
-
-			var command = new SqlCommand(query, connection);
-
-			string query2 = $@"
-        SELECT COLUMN_NAME 
-        FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE 
-        WHERE OBJECTPROPERTY(OBJECT_ID(CONSTRAINT_SCHEMA + '.' + CONSTRAINT_NAME), 'IsPrimaryKey') = 1 
-        AND TABLE_NAME = '{tableName}'";
-
-			var command2 = new SqlCommand(query2, connection);
-
-			try
-			{
-				connection.Open();
-
-				var reader = command.ExecuteReader();
-				var columns = new List<TableColumnInfo>();
-				var _tableName = string.Empty;
-				var tableCatalog = string.Empty;
-				var tableSchema = string.Empty;
-
-				while (reader.Read())
-				{
-					_tableName = reader["TABLE_NAME"].ToString() ?? string.Empty;
-					tableCatalog = reader["TABLE_CATALOG"].ToString() ?? string.Empty;
-					tableSchema = reader["TABLE_SCHEMA"].ToString() ?? string.Empty;
-
-					var columnName = reader["COLUMN_NAME"].ToString() ?? string.Empty;
-					var dataType = reader["DATA_TYPE"].ToString() ?? string.Empty;
-					var maxLength = reader["CHARACTER_MAXIMUM_LENGTH"].ToString() ?? string.Empty;
-
-					if (string.IsNullOrEmpty(maxLength))
-					{
-						maxLength = $"{reader["NUMERIC_PRECISION"]},{reader["NUMERIC_SCALE"]}";
-					}
-					if (maxLength == ",")
-					{
-						maxLength = string.Empty;
-					}
-
-					var isNotNull = (reader["IS_NULLABLE"].ToString() ?? string.Empty) == "NO";
-
-					// IsIdentity 정보 추출 (1이면 true, 0이면 false)
-					var isIdentity = Convert.ToInt32(reader["IS_IDENTITY"]) == 1;
-
-					var colInfo = new TableColumnInfo(columnName, dataType, maxLength, isNotNull)
-					{
-						IsIdentity = isIdentity
-					};
-					columns.Add(colInfo);
-				}
-				reader.Close();
-
-				// Primary Key 정보 설정
-				var reader2 = command2.ExecuteReader();
-				while (reader2.Read())
-				{
-					var value = reader2["COLUMN_NAME"].ToString();
-					if (string.IsNullOrEmpty(value)) continue;
-
-					var column = columns.Find(x => x.Name.Equals(value));
-					if (column != null)
-					{
-						column.IsKey = true;
-					}
-				}
-				reader2.Close();
-
-				/* Description 설정 */
-				var descriptions = GetDescription(tableName).ToList();
-				foreach (var col in columns)
-				{
-					var description = descriptions.Find(x => x.ColumnName.Equals(col.Name));
-					if (description != null)
-					{
-						col.Description = description.Description;
-					}
-				}
-
-				return new TableInfo(_tableName, tableCatalog, tableSchema, columns);
-			}
-			catch
-			{
-				throw;
-			}
+			return GetTableInfo(SqlObjectName.FromDisplayName(tableName));
 		}
 
+		/// <summary>
+		/// 컬럼/기본키/설명을 한 번에 읽는다.
+		/// 개체 ID로 찾으므로 스키마가 다른 같은 이름의 테이블 컬럼이 섞이지 않는다(예전에는 TABLE_NAME만으로 찾아 섞였다).
+		/// 사용자 테이블만 찾는다(뷰나 테이블 반환 함수는 저장 대상이 아니다). 없으면 컬럼이 빈 TableInfo를 돌려준다.
+		/// </summary>
+		public TableInfo GetTableInfo(SqlObjectName tableName)
+		{
+			const string query = @"
+DECLARE @id INT = OBJECT_ID(@name, 'U');
+
+SELECT OBJECT_NAME(@id) AS TABLE_NAME, DB_NAME() AS TABLE_CATALOG, OBJECT_SCHEMA_NAME(@id) AS TABLE_SCHEMA;
+
+SELECT c.COLUMN_NAME, c.DATA_TYPE, c.CHARACTER_MAXIMUM_LENGTH, c.NUMERIC_PRECISION, c.NUMERIC_SCALE, c.DATETIME_PRECISION, c.IS_NULLABLE,
+	COLUMNPROPERTY(@id, c.COLUMN_NAME, 'IsIdentity') AS IS_IDENTITY,
+	COLUMNPROPERTY(@id, c.COLUMN_NAME, 'IsComputed') AS IS_COMPUTED
+FROM INFORMATION_SCHEMA.COLUMNS c
+WHERE @id IS NOT NULL AND c.TABLE_SCHEMA = OBJECT_SCHEMA_NAME(@id) AND c.TABLE_NAME = OBJECT_NAME(@id)
+ORDER BY c.ORDINAL_POSITION;
+
+SELECT col.name AS COLUMN_NAME
+FROM sys.indexes i
+JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+JOIN sys.columns col ON col.object_id = ic.object_id AND col.column_id = ic.column_id
+WHERE i.object_id = @id AND i.is_primary_key = 1
+ORDER BY ic.key_ordinal;
+
+SELECT col.name AS COLUMN_NAME, CONVERT(NVARCHAR(4000), ep.value) AS DESCRIPTION
+FROM sys.extended_properties ep
+JOIN sys.columns col ON ep.major_id = col.object_id AND ep.minor_id = col.column_id
+WHERE ep.class = 1 AND ep.major_id = @id AND ep.name = 'MS_Description';";
+
+			using var connection = OpenConnection();
+			using var command = new SqlCommand(query, connection);
+			command.Parameters.Add(NameParameter("@name", tableName.Quoted));
+			using var reader = command.ExecuteReader();
+
+			var name = tableName.Name;
+			var catalog = string.Empty;
+			var schema = tableName.Schema;
+			if (reader.Read())
+			{
+				name = reader["TABLE_NAME"] as string ?? name;
+				catalog = reader["TABLE_CATALOG"] as string ?? string.Empty;
+				schema = reader["TABLE_SCHEMA"] as string ?? schema;
+			}
+
+			var columns = new List<TableColumnInfo>();
+			reader.NextResult();
+			while (reader.Read())
+			{
+				var maxLength = reader["CHARACTER_MAXIMUM_LENGTH"] is DBNull ? string.Empty : Convert.ToString(reader["CHARACTER_MAXIMUM_LENGTH"]) ?? string.Empty;
+				if (string.IsNullOrEmpty(maxLength))
+				{
+					maxLength = $"{reader["NUMERIC_PRECISION"]},{reader["NUMERIC_SCALE"]}";
+				}
+				if (maxLength == "," || maxLength.EndsWith(','))
+				{
+					// float/real은 소수 자릿수가 없다. 길이를 비워 둬야 float(53,) 같은 형식이 만들어지지 않는다.
+					maxLength = string.Empty;
+				}
+
+				columns.Add(new TableColumnInfo(
+					reader["COLUMN_NAME"] as string ?? string.Empty,
+					reader["DATA_TYPE"] as string ?? string.Empty,
+					maxLength,
+					(reader["IS_NULLABLE"] as string ?? string.Empty) == "NO")
+				{
+					IsIdentity = reader["IS_IDENTITY"] is not DBNull && Convert.ToInt32(reader["IS_IDENTITY"]) == 1,
+					IsComputed = reader["IS_COMPUTED"] is not DBNull && Convert.ToInt32(reader["IS_COMPUTED"]) == 1,
+					DateTimePrecision = reader["DATETIME_PRECISION"] is DBNull ? null : Convert.ToInt32(reader["DATETIME_PRECISION"])
+				});
+			}
+
+			reader.NextResult();
+			while (reader.Read())
+			{
+				var column = columns.Find(x => x.Name.Equals(reader["COLUMN_NAME"] as string, StringComparison.Ordinal));
+				if (column != null)
+				{
+					column.IsKey = true;
+				}
+			}
+
+			reader.NextResult();
+			while (reader.Read())
+			{
+				var column = columns.Find(x => x.Name.Equals(reader["COLUMN_NAME"] as string, StringComparison.Ordinal));
+				if (column != null)
+				{
+					column.Description = reader["DESCRIPTION"] as string ?? string.Empty;
+				}
+			}
+
+			return new TableInfo(name, catalog, schema, columns);
+		}
+
+		/// <summary>
+		/// 기본키 컬럼 이름(키 순서대로).
+		/// </summary>
 		public IEnumerable<string> GetTablePrimaryKeyNames(string tableName)
 		{
-			using var connection = new SqlConnection(GetConnectionString());
-			string query = $"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE OBJECTPROPERTY(OBJECT_ID(CONSTRAINT_SCHEMA + '.' + CONSTRAINT_NAME), 'IsPrimaryKey') = 1 AND TABLE_NAME = '{tableName}'";
-			var command = new SqlCommand(query, connection);
-
-			try
-			{
-				connection.Open();
-				var reader = command.ExecuteReader();
-
-				List<string> primaryKeys = [];
-				while (reader.Read())
-				{
-					var value = reader["COLUMN_NAME"].ToString();
-					if (string.IsNullOrEmpty(value))
-					{
-						continue;
-					}
-
-					primaryKeys.Add(value);
-
-				}
-				reader.Close();
-
-				return primaryKeys;
-			}
-			catch
-			{
-				throw;
-			}
+			return GetTableInfo(tableName).KeyColumns.Select(x => x.Name).ToList();
 		}
 
+		/// <summary>
+		/// 테이블 이름 변경. 스키마는 바꾸지 않는다.
+		/// </summary>
 		public string Rename(string source, string destination)
 		{
-			return Execute($"EXEC sp_rename '{source}', '{destination}'");
+			return RenameObject(TreeNodeType.TableNode, source, destination);
 		}
 		#endregion
 
 		#region Table Column
 		public string RenameColumn(string tableName, string sourceColumnName, string destinationColumnName)
 		{
-			return Execute($"EXEC sp_rename '{tableName}.{sourceColumnName}', '{destinationColumnName}', 'COLUMN'");
+			var table = SqlObjectName.FromDisplayName(tableName);
+			return Execute("EXEC sp_rename @objname, @newname, 'COLUMN'",
+				NameParameter("@objname", $"{table.Quoted}.{SqlObjectName.Quote(sourceColumnName)}"),
+				NameParameter("@newname", destinationColumnName));
 		}
 
 		public string AddColumn(string tableName, string columnName, string dataTypeString, string? description = null, bool? isNotNull = null)
 		{
-			var query = $"ALTER TABLE {tableName} ADD {columnName} {dataTypeString}";
+			var table = SqlObjectName.FromDisplayName(tableName);
+			var query = $"ALTER TABLE {table.Quoted} ADD {SqlObjectName.Quote(columnName)} {dataTypeString}";
 			if (isNotNull != null)
 			{
 				query += isNotNull.Value ? " NOT NULL" : " NULL";
@@ -656,7 +939,7 @@ namespace SqlServerWorkspace.Data
 				return result;
 			}
 
-			if (description != null)
+			if (!string.IsNullOrEmpty(description))
 			{
 				result = SetDescription(tableName, columnName, description);
 			}
@@ -666,11 +949,13 @@ namespace SqlServerWorkspace.Data
 
 		public string DropColumn(string tableName, string columnName)
 		{
-			var result = Execute($"ALTER TABLE {tableName} DROP COLUMN {columnName}");
-
-			return result;
+			var table = SqlObjectName.FromDisplayName(tableName);
+			return Execute($"ALTER TABLE {table.Quoted} DROP COLUMN {SqlObjectName.Quote(columnName)}");
 		}
 
+		/// <summary>
+		/// null로 넘긴 항목은 바꾸지 않는다. 이름은 실제로 달라졌을 때만 바꾼다.
+		/// </summary>
 		public string ModifyColumn(string tableName, string sourceColumnName, string? destinationColumnName = null, string? dataTypeString = null, string? description = null, bool? isNotNull = null)
 		{
 			var result = string.Empty;
@@ -685,7 +970,8 @@ namespace SqlServerWorkspace.Data
 
 			if (dataTypeString != null)
 			{
-				var query = $"ALTER TABLE {tableName} ALTER COLUMN {sourceColumnName} {dataTypeString}";
+				var table = SqlObjectName.FromDisplayName(tableName);
+				var query = $"ALTER TABLE {table.Quoted} ALTER COLUMN {SqlObjectName.Quote(sourceColumnName)} {dataTypeString}";
 				if (isNotNull != null)
 				{
 					query += isNotNull.Value ? " NOT NULL" : " NULL";
@@ -697,7 +983,7 @@ namespace SqlServerWorkspace.Data
 				return result;
 			}
 
-			if (destinationColumnName != null)
+			if (!string.IsNullOrEmpty(destinationColumnName) && !destinationColumnName.Equals(sourceColumnName, StringComparison.Ordinal))
 			{
 				result = RenameColumn(tableName, sourceColumnName, destinationColumnName);
 			}
@@ -708,256 +994,266 @@ namespace SqlServerWorkspace.Data
 
 		#region Constraint
 		/// <summary>
-		/// 테이블의 Primary Key를 완전히 새로 지정합니다. (기존 PK 있으면 삭제 후 생성)
+		/// 기본키를 참조하는 외래키만 고른다. UNIQUE 키를 참조하는 외래키는 기본키를 바꿔도 남는다.
+		/// 예전에는 이 테이블을 참조하는 외래키를 모두 골라, 기본키를 바꾸면 UNIQUE 키를 참조하던 외래키까지 지웠다.
 		/// </summary>
-		/// <param name="tableName">테이블 이름</param>
-		/// <param name="primaryKeyColumnNames">새로운 PK로 사용할 컬럼들</param>
-		/// <param name="clustered">클러스터드 여부 (기본값 false)</param>
-		/// <returns>성공 시 빈 문자열, 실패 시 오류 메시지</returns>
-		public string SetPrimaryKey(string tableName, IEnumerable<string> columnNames, bool clustered = false)
-		{
-			// 1. 이 테이블(PK가 있는 테이블)이 다른 테이블에 의해 참조되고 있는지 확인 & FK 모두 Drop
-			var fkDropResult = DropAllReferencingForeignKeys(tableName);
-			if (!string.IsNullOrEmpty(fkDropResult))
-			{
-				return fkDropResult;
-			}
-
-			// 2. 기존 PK Drop
-			var dropResult = DropPrimaryKeyIfExists(tableName);
-			if (!string.IsNullOrEmpty(dropResult))
-			{
-				return dropResult;
-			}
-
-			// 3. 새 PK가 필요하면 Create
-			if (columnNames?.Any() == true)
-			{
-				var createResult = CreatePrimaryKey(tableName, columnNames, clustered);
-				if (!string.IsNullOrEmpty(createResult))
-				{
-					return createResult;
-				}
-			}
-
-			// 참고: FK를 다시 살리고 싶다면 별도 로직 필요 (지금은 Drop만 함)
-			// → 나중에 데이터 무결성 복구를 원하면 FK 재생성 로직을 추가하세요
-
-			return string.Empty;
-		}
-
-		public string? GetConstraintName(string tableName)
-		{
-			return Select("CONSTRAINT_NAME", "INFORMATION_SCHEMA.TABLE_CONSTRAINTS", $"TABLE_NAME = '{tableName}'").Field("CONSTRAINT_NAME").FirstOrDefault();
-		}
+		private const string PrimaryKeyForeignKeyCondition = "fk.key_index_id = (SELECT i.index_id FROM sys.indexes i WHERE i.object_id = fk.referenced_object_id AND i.is_primary_key = 1)";
 
 		/// <summary>
-		/// 테이블의 기존 Primary Key 제약 조건을 삭제합니다. (존재하지 않으면 아무 일도 하지 않음)
+		/// 이 테이블의 기본키를 참조하는 외래키 목록(참조하는 테이블.제약조건 이름).
+		/// 기본키를 바꾸려면 이 외래키들을 지워야 하므로 호출부에서 먼저 확인을 받는다.
 		/// </summary>
-		/// <returns>성공 시 빈 문자열, 실패 시 오류 메시지</returns>
-		public string DropPrimaryKeyIfExists(string tableName)
+		public List<string> GetReferencingForeignKeys(string tableName)
 		{
-			try
-			{
-				// 현재 PK 제약조건 이름 찾기
-				var pkName = GetPrimaryKeyConstraintName(tableName);
-				if (string.IsNullOrWhiteSpace(pkName))
-				{
-					return string.Empty; // PK가 애초에 없음 → 성공으로 간주
-				}
-
-				string sql = $@"
-IF EXISTS (SELECT * FROM sys.key_constraints 
-           WHERE name = '{pkName}' 
-           AND parent_object_id = OBJECT_ID('{tableName}'))
-BEGIN
-    ALTER TABLE [{tableName}] DROP CONSTRAINT [{pkName}];
-END";
-
-				return Execute(sql);
-			}
-			catch (Exception ex)
-			{
-				return $"Drop PK failed: {ex.Message}";
-			}
-		}
-
-		/// <summary>
-		/// 테이블의 Primary Key 제약조건 이름을 반환합니다. 없으면 null 또는 빈 문자열
-		/// </summary>
-		private string? GetPrimaryKeyConstraintName(string tableName)
-		{
-			string query = $@"
-SELECT name 
-FROM sys.key_constraints 
-WHERE [type] = 'PK' 
-  AND parent_object_id = OBJECT_ID('{tableName}')";
-
-			var dt = Select(query);
-			if (dt.Rows.Count == 0) return null;
-			return dt.Rows[0]["name"]?.ToString();
-		}
-
-		/// <summary>
-		/// 테이블에 새로운 Primary Key 제약 조건을 생성합니다.
-		/// </summary>
-		/// <param name="tableName">테이블 이름</param>
-		/// <param name="columns">PK로 사용할 컬럼 이름들 (순서 중요)</param>
-		/// <param name="clustered">클러스터드 인덱스로 만들지 여부 (기본값: false = NONCLUSTERED)</param>
-		/// <returns>성공 시 빈 문자열, 실패 시 오류 메시지</returns>
-		public string CreatePrimaryKey(string tableName, IEnumerable<string> columns, bool clustered = false)
-		{
-			if (columns == null || !columns.Any())
-				return "Primary key에 사용할 컬럼이 없습니다.";
-
-			var columnList = string.Join(", ", columns.Select(c => $"[{c.Trim()}] ASC"));
-
-			string clusteredOption = clustered ? "CLUSTERED" : "NONCLUSTERED";
-
-			string constraintName = $"XPK_{tableName}";
-
-			string sql = $@"
-ALTER TABLE [{tableName}]
-ADD CONSTRAINT [{constraintName}] PRIMARY KEY {clusteredOption} 
-(
-    {columnList}
-);";
-
-			return Execute(sql);
-		}
-
-		/// <summary>
-		/// 지정한 테이블을 참조하는 모든 외래키(FK)를 삭제합니다.
-		/// 성공 시 빈 문자열 반환, 실패 시 오류 메시지 반환
-		/// </summary>
-		public string DropAllReferencingForeignKeys(string referencedTableName)
-		{
-			// 1. 참조하는 FK 목록 가져오기
-			string query = @"
-SELECT 
-    fk.name AS FKName,
-    OBJECT_SCHEMA_NAME(fk.parent_object_id) + '.' + OBJECT_NAME(fk.parent_object_id) AS ReferencingTable
+			var table = SqlObjectName.FromDisplayName(tableName);
+			var result = Select($@"
+SELECT QUOTENAME(OBJECT_SCHEMA_NAME(fk.parent_object_id)) + '.' + QUOTENAME(OBJECT_NAME(fk.parent_object_id)) + ' (' + fk.name + ')' AS Name
 FROM sys.foreign_keys fk
-WHERE fk.referenced_object_id = OBJECT_ID(@ReferencedTable)";
+WHERE fk.referenced_object_id = OBJECT_ID(@name) AND {PrimaryKeyForeignKeyCondition}
+ORDER BY Name", NameParameter("@name", table.Quoted));
 
-			DataTable dt;
+			return result.Field("Name").ToList();
+		}
+
+		/// <summary>
+		/// 테이블의 기본키를 새로 지정한다(기존 PK가 있으면 지우고 만든다). 컬럼이 없으면 PK만 지운다.
+		/// 이 테이블의 기본키를 참조하는 외래키는 삭제된다(다시 만들지 않는다). 호출 전에 GetReferencingForeignKeys로 확인을 받을 것.
+		/// 외래키 삭제 → PK 삭제 → PK 생성을 한 트랜잭션으로 한다. 예전에는 따로 실행해서, 새 PK를 만들다 실패하면
+		/// (NULL 허용 컬럼, 중복 값 등) 기존 PK와 외래키만 지워진 채 남아 그리드 저장도 할 수 없게 됐다.
+		/// </summary>
+		/// <param name="clustered">null이면 기존 PK의 클러스터형 여부를 그대로 따른다. 예전에는 항상 NONCLUSTERED로 바꿔 버렸다.</param>
+		/// <returns>성공 시 빈 문자열, 실패 시 오류 메시지(아무것도 바뀌지 않는다)</returns>
+		public string SetPrimaryKey(string tableName, IEnumerable<string> columnNames, bool? clustered = null)
+		{
+			var table = SqlObjectName.FromDisplayName(tableName);
+			var columns = columnNames?.Select(x => x.Trim()).Where(x => x.Length > 0).ToList() ?? [];
+
 			try
 			{
-				dt = Select(query, new SqlParameter("@ReferencedTable", referencedTableName));
+				using var connection = OpenConnection();
+				using var transaction = connection.BeginTransaction();
+				try
+				{
+					SqlCommand Command(string text)
+					{
+						var command = new SqlCommand(text, connection, transaction);
+						command.Parameters.Add(NameParameter("@name", table.Quoted));
+						return command;
+					}
+
+					bool isClustered;
+					using (var command = Command("SELECT type_desc FROM sys.indexes WHERE object_id = OBJECT_ID(@name) AND is_primary_key = 1"))
+					{
+						isClustered = clustered ?? string.Equals(command.ExecuteScalar() as string, "CLUSTERED", StringComparison.OrdinalIgnoreCase);
+					}
+
+					var foreignKeys = new List<(string Name, string Table)>();
+					using (var command = Command($@"
+SELECT fk.name, QUOTENAME(OBJECT_SCHEMA_NAME(fk.parent_object_id)) + '.' + QUOTENAME(OBJECT_NAME(fk.parent_object_id))
+FROM sys.foreign_keys fk
+WHERE fk.referenced_object_id = OBJECT_ID(@name) AND {PrimaryKeyForeignKeyCondition}"))
+					using (var reader = command.ExecuteReader())
+					{
+						while (reader.Read())
+						{
+							foreignKeys.Add((reader.GetString(0), reader.GetString(1)));
+						}
+					}
+
+					foreach (var (name, referencingTable) in foreignKeys)
+					{
+						using var command = Command($"ALTER TABLE {referencingTable} DROP CONSTRAINT {SqlObjectName.Quote(name)}");
+						command.ExecuteNonQuery();
+					}
+
+					string? primaryKeyName;
+					using (var command = Command("SELECT name FROM sys.key_constraints WHERE [type] = 'PK' AND parent_object_id = OBJECT_ID(@name)"))
+					{
+						primaryKeyName = command.ExecuteScalar() as string;
+					}
+
+					if (!string.IsNullOrEmpty(primaryKeyName))
+					{
+						using var command = Command($"ALTER TABLE {table.Quoted} DROP CONSTRAINT {SqlObjectName.Quote(primaryKeyName)}");
+						command.ExecuteNonQuery();
+					}
+
+					if (columns.Count > 0)
+					{
+						var keyList = string.Join(", ", columns.Select(x => $"{SqlObjectName.Quote(x)} ASC"));
+						using var command = Command($"ALTER TABLE {table.Quoted} ADD CONSTRAINT {SqlObjectName.Quote($"XPK_{table.Name}")} PRIMARY KEY {(isClustered ? "CLUSTERED" : "NONCLUSTERED")} ({keyList})");
+						command.ExecuteNonQuery();
+					}
+
+					transaction.Commit();
+					return string.Empty;
+				}
+				catch
+				{
+					try
+					{
+						transaction.Rollback();
+					}
+					catch
+					{
+						// 연결이 끊겼으면 서버가 되돌린다. 원래 오류를 보여준다.
+					}
+					throw;
+				}
 			}
 			catch (Exception ex)
 			{
-				return $"FK 목록 조회 실패: {ex.Message}";
+				return ex.Message;
 			}
-
-			if (dt.Rows.Count == 0)
-			{
-				return string.Empty;  // 참조하는 FK가 하나도 없음 → 성공
-			}
-
-			// 2. 각 FK 삭제 시도
-			foreach (DataRow row in dt.Rows)
-			{
-				string fkName = row["FKName"]?.ToString() ?? "";
-				string referencingTable = row["ReferencingTable"]?.ToString() ?? "";
-
-				if (string.IsNullOrWhiteSpace(fkName) || string.IsNullOrWhiteSpace(referencingTable))
-				{
-					continue;
-				}
-
-				string dropSql = $"ALTER TABLE {referencingTable} DROP CONSTRAINT [{fkName}];";
-
-				string result = Execute(dropSql);
-				if (!string.IsNullOrEmpty(result))
-				{
-					return $"FK 삭제 실패\n" +
-						   $"테이블: {referencingTable}\n" +
-						   $"제약조건: {fkName}\n" +
-						   $"오류: {result}";
-				}
-
-				// 로그용 (필요하면 나중에 로거로 변경)
-				// Console.WriteLine($"Dropped FK: {fkName} from {referencingTable}");
-			}
-
-			return string.Empty;
 		}
 		#endregion
 
 		#region Description
-		/*
-		    -- 설명 등록
-			exec sp_addextendedproperty
-			@name = N'MS_Description',
-			@value = N'테스트',
-			@level0type = N'SCHEMA', @level0name = N'dbo',
-			@level1type = N'TABLE',  @level1name = N'a_err_log',
-			@level2type = N'COLUMN', @level2name = N'd7';
-			
-			-- 설명 조회
-			SELECT 
-			    tbl.name AS TableName,
-			    col.name AS ColumnName,
-			    ep.value AS Description
-			FROM 
-			    sys.extended_properties AS ep
-			    INNER JOIN sys.columns AS col ON ep.major_id = col.object_id AND ep.minor_id = col.column_id
-			    INNER JOIN sys.tables AS tbl ON col.object_id = tbl.object_id
-			WHERE 
-			    ep.name = 'MS_Description'
-			    AND tbl.name = 'a_err_log'; 
-			
-			
-			-- 설명 수정
-			EXEC sp_updateextendedproperty 
-			    @name = N'MS_Description',
-			    @value = N'', 
-			    @level0type = N'SCHEMA', @level0name = N'dbo',
-			    @level1type = N'TABLE',  @level1name = N'a_err_log',
-			    @level2type = N'COLUMN', @level2name = N'd7';
-			
-			-- 전체 테이블의 설명 조회
-			SELECT 
-			    tbl.name AS TableName,
-			    col.name AS ColumnName,
-			    ep.value AS Description
-			FROM 
-			    sys.extended_properties AS ep
-			    INNER JOIN sys.columns AS col ON ep.major_id = col.object_id AND ep.minor_id = col.column_id
-			    INNER JOIN sys.tables AS tbl ON col.object_id = tbl.object_id
-			WHERE 
-			    ep.name = 'MS_Description';
-		*/
+		/// <summary>
+		/// 컬럼 설명(MS_Description)을 넣거나 바꾼다.
+		/// 값과 이름은 파라미터로 넘긴다. 예전에는 문자열에 그대로 넣어 따옴표가 들어간 설명을 저장하지 못했고, 스키마도 dbo로 고정이었다.
+		/// </summary>
 		public string SetDescription(string tableName, string columnName, string description, string descriptionName = "MS_Description")
 		{
+			var table = SqlObjectName.FromDisplayName(tableName);
+
+			const string query = @"
+IF EXISTS (
+	SELECT 1 FROM sys.extended_properties ep
+	JOIN sys.columns c ON ep.major_id = c.object_id AND ep.minor_id = c.column_id
+	WHERE ep.class = 1 AND ep.major_id = OBJECT_ID(@table) AND c.name = @column AND ep.name = @propertyName)
+	EXEC sp_updateextendedproperty @name = @propertyName, @value = @value,
+		@level0type = N'SCHEMA', @level0name = @schema, @level1type = N'TABLE', @level1name = @tableName, @level2type = N'COLUMN', @level2name = @column;
+ELSE
+	EXEC sp_addextendedproperty @name = @propertyName, @value = @value,
+		@level0type = N'SCHEMA', @level0name = @schema, @level1type = N'TABLE', @level1name = @tableName, @level2type = N'COLUMN', @level2name = @column;";
+
+			return Execute(query,
+				NameParameter("@table", table.Quoted),
+				NameParameter("@schema", table.Schema),
+				NameParameter("@tableName", table.Name),
+				NameParameter("@column", columnName),
+				NameParameter("@propertyName", descriptionName),
+				new SqlParameter("@value", SqlDbType.NVarChar, 4000) { Value = description ?? string.Empty });
+		}
+		#endregion
+
+		#region Programmable Object (View / Function / Procedure)
+		public static string GetObjectKeyword(TreeNodeType type) => type switch
+		{
+			TreeNodeType.TableNode => "TABLE",
+			TreeNodeType.ViewNode => "VIEW",
+			TreeNodeType.FunctionNode => "FUNCTION",
+			TreeNodeType.ProcedureNode => "PROCEDURE",
+			_ => string.Empty
+		};
+
+		/// <summary>
+		/// 새 이름에 스키마가 없으면 원본 스키마를 따른다.
+		/// </summary>
+		private static SqlObjectName ResolveNewName(SqlObjectName source, string newName)
+		{
+			var parsed = SqlObjectName.Parse(newName);
+			return string.IsNullOrEmpty(parsed.Schema) ? parsed with { Schema = source.Schema } : parsed;
+		}
+
+		public string GetObjectDefinition(SqlObjectName name)
+		{
+			return Scalar("SELECT OBJECT_DEFINITION(OBJECT_ID(@name))", NameParameter("@name", name.Quoted)) as string ?? string.Empty;
+		}
+
+		/// <summary>
+		/// 트리/탭에 표시된 이름으로 정의문을 가져온다. dbo가 아닌 개체는 schema.name으로 표시되므로 그대로 찾을 수 있다.
+		/// </summary>
+		public string GetObject(string objectName)
+		{
+			return GetObjectDefinition(SqlObjectName.FromDisplayName(objectName));
+		}
+
+		/// <summary>
+		/// 정의문과, 만들 때의 ANSI_NULLS/QUOTED_IDENTIFIER 설정. 없는 개체면 null, 암호화된 개체는 Definition이 빈 문자열.
+		/// </summary>
+		public SqlModuleDefinition? GetModuleDefinition(SqlObjectName name)
+		{
+			using var connection = OpenConnection();
+			return ReadModuleDefinition(connection, null, name);
+		}
+
+		private static SqlModuleDefinition? ReadModuleDefinition(SqlConnection connection, SqlTransaction? transaction, SqlObjectName name)
+		{
+			using var command = new SqlCommand("SELECT definition, uses_ansi_nulls, uses_quoted_identifier FROM sys.sql_modules WHERE object_id = OBJECT_ID(@name)", connection, transaction);
+			command.Parameters.Add(NameParameter("@name", name.Quoted));
+			using var reader = command.ExecuteReader();
+			if (!reader.Read())
+			{
+				return null;
+			}
+
+			return new SqlModuleDefinition(
+				reader.IsDBNull(0) ? string.Empty : reader.GetString(0),
+				reader.IsDBNull(1) || reader.GetBoolean(1),
+				reader.IsDBNull(2) || reader.GetBoolean(2));
+		}
+
+		/// <summary>
+		/// 개체를 만들 때와 같은 설정으로 맞춘다. SqlClient 기본값(둘 다 ON)으로 다시 만들면 = NULL 비교나 큰따옴표 문자열의 뜻이 바뀐다.
+		/// SET QUOTED_IDENTIFIER는 구문을 읽을 때 적용되므로 정의문과 다른 명령으로 먼저 보낸다.
+		/// </summary>
+		private static void ApplyModuleSettings(SqlConnection connection, SqlTransaction transaction, SqlModuleDefinition module)
+		{
+			using var command = new SqlCommand($"SET ANSI_NULLS {(module.UsesAnsiNulls ? "ON" : "OFF")}; SET QUOTED_IDENTIFIER {(module.UsesQuotedIdentifier ? "ON" : "OFF")};", connection, transaction);
+			command.ExecuteNonQuery();
+		}
+
+		/// <summary>
+		/// 정의문의 머리 이름만 바꿔 새 개체를 만든다(원본의 ANSI_NULLS/QUOTED_IDENTIFIER 설정 유지).
+		/// 예전에는 서버에서 REPLACE('CREATE PROCEDURE [dbo].[원본]', ...)로 바꿔, 머리 모양이 조금만 달라도(dbo.x, PROC, 대소문자)
+		/// 원본 정의를 그대로 실행해 실패했고, sp_rename된 개체는 옛 이름의 개체를 조용히 다시 만들었다.
+		/// </summary>
+		public string CopyObject(TreeNodeType type, string sourceName, string destinationName)
+		{
+			if (type is not (TreeNodeType.ViewNode or TreeNodeType.FunctionNode or TreeNodeType.ProcedureNode))
+			{
+				return "복제를 지원하지 않는 항목입니다.";
+			}
+
 			try
 			{
-				var builder = new StringBuilder();
-				var descriptions = GetDescription(tableName, columnName);
+				var source = SqlObjectName.FromDisplayName(sourceName);
+				var destination = ResolveNewName(source, destinationName);
 
-				if (descriptions.Any())
+				using var connection = OpenConnection();
+				using var transaction = connection.BeginTransaction();
+				try
 				{
-					builder.AppendLine($"exec sp_updateextendedproperty");
-					builder.AppendLine($"@name = N'{descriptionName}',");
-					builder.AppendLine($"@value = N'{description}',");
-					builder.AppendLine($"@level0type = N'SCHEMA', @level0name = N'dbo',");
-					builder.AppendLine($"@level1type = N'TABLE',  @level1name = N'{tableName}',");
-					builder.AppendLine($"@level2type = N'COLUMN', @level2name = N'{columnName}'");
+					var module = ReadModuleDefinition(connection, transaction, source);
+					if (module == null || module.Definition.Length == 0)
+					{
+						transaction.Rollback();
+						return $"'{source.DisplayName}'의 정의를 읽지 못했습니다. 없는 개체이거나, 암호화되었거나, 권한이 없습니다.";
+					}
+
+					var createStatement = SqlScript.ReplaceObjectName(module.Definition, destination);
+					if (createStatement == null)
+					{
+						transaction.Rollback();
+						return $"'{source.DisplayName}'의 정의에서 CREATE 구문을 찾지 못했습니다.";
+					}
+
+					ApplyModuleSettings(connection, transaction, module);
+					using (var create = new SqlCommand(createStatement, connection, transaction))
+					{
+						create.ExecuteNonQuery();
+					}
+
+					transaction.Commit();
+					return string.Empty;
 				}
-				else
+				catch
 				{
-					builder.AppendLine($"exec sp_addextendedproperty");
-					builder.AppendLine($"@name = N'{descriptionName}',");
-					builder.AppendLine($"@value = N'{description}',");
-					builder.AppendLine($"@level0type = N'SCHEMA', @level0name = N'dbo',");
-					builder.AppendLine($"@level1type = N'TABLE',  @level1name = N'{tableName}',");
-					builder.AppendLine($"@level2type = N'COLUMN', @level2name = N'{columnName}'");
+					RollbackQuietly(transaction);
+					throw;
 				}
-
-				var result = Execute(builder.ToString());
-
-				return result;
 			}
 			catch (Exception ex)
 			{
@@ -965,231 +1261,139 @@ WHERE fk.referenced_object_id = OBJECT_ID(@ReferencedTable)";
 			}
 		}
 
-		public IEnumerable<ColumnDescription> GetDescription(string tableName = "", string columnName = "", string descriptionName = "MS_Description")
+		/// <summary>
+		/// 이름 변경. 테이블은 sp_rename만, 프로시저/함수/뷰는 sp_rename 뒤에 정의문 머리를 새 이름으로 맞춰 ALTER한다(한 트랜잭션).
+		/// - sp_rename만 하면 정의문(sys.sql_modules)에 옛 이름이 남아(MS 문서에 명시된 동작) 나중에 열어서 저장하면 옛 이름으로 ALTER가 나갔다.
+		/// - 새 이름으로 만들고 원본을 지우는 방식은 권한(GRANT), 확장 속성, 뷰의 인덱스와 INSTEAD OF 트리거가 모두 사라졌다.
+		///   sp_rename + ALTER는 개체가 그대로라(object_id 유지) 이것들이 남는다.
+		/// - 인덱스가 있는 뷰는 ALTER VIEW가 인덱스를 모두 지우므로 머리를 고치지 않는다(편집기는 열 때 실제 이름으로 고쳐 보여준다).
+		/// - 암호화된 개체는 정의를 읽을 수 없어 sp_rename만 한다.
+		/// </summary>
+		public string RenameObject(TreeNodeType type, string sourceName, string newName)
 		{
-			using var connection = new SqlConnection(GetConnectionString());
-			string query = $"SELECT tbl.name AS TableName, col.name AS ColumnName, ep.value AS Description FROM sys.extended_properties AS ep INNER JOIN sys.columns AS col ON ep.major_id = col.object_id AND ep.minor_id = col.column_id INNER JOIN sys.tables AS tbl ON col.object_id = tbl.object_id WHERE ep.name = '{descriptionName}'";
-			if (tableName != string.Empty)
-			{
-				query += $" AND tbl.name = '{tableName}'";
-			}
-			if (columnName != string.Empty)
-			{
-				query += $" AND col.name = '{columnName}'";
-			}
-			var command = new SqlCommand(query, connection);
-
 			try
 			{
-				connection.Open();
-				var reader = command.ExecuteReader();
+				var source = SqlObjectName.FromDisplayName(sourceName);
+				var destination = ResolveNewName(source, newName);
 
-				List<ColumnDescription> descriptions = [];
-				while (reader.Read())
+				if (!destination.Schema.Equals(source.Schema, StringComparison.OrdinalIgnoreCase))
 				{
-					var table = reader["TableName"].ToString() ?? string.Empty;
-					var column = reader["ColumnName"].ToString() ?? string.Empty;
-					var description = reader["Description"].ToString() ?? string.Empty;
-
-					descriptions.Add(new ColumnDescription(table, column, description));
+					return "이름 변경으로 스키마는 바꿀 수 없습니다.";
 				}
-				reader.Close();
 
-				return descriptions;
-			}
-			catch
-			{
-				throw;
-			}
-		}
-		#endregion
-
-		#region View
-		public IEnumerable<string> SelectViewNames()
-		{
-			return Select("table_name", "INFORMATION_SCHEMA.VIEWS").Field("table_name");
-		}
-
-		public string CopyView(string source, string destination)
-		{
-			try
-			{
-				return Execute($@"DECLARE @sql NVARCHAR(MAX)
-   									SELECT @sql = OBJECT_DEFINITION(OBJECT_ID('{source}'))
-   									SET @sql = REPLACE(@sql, 'CREATE VIEW [dbo].[{source}]', 'CREATE VIEW [dbo].[{destination}]')
-   									SET @sql = REPLACE(@sql, 'ALTER VIEW', 'CREATE VIEW')
-   									EXEC sp_executesql @sql");
-			}
-			catch (Exception ex)
-			{
-				return $"Error copying view: {ex.Message}";
-			}
-		}
-
-		public string RemoveView(string viewName)
-		{
-			try
-			{
-				return Execute($@"IF OBJECT_ID('[dbo].[{viewName}]', 'V') IS NOT NULL
-   									DROP VIEW [dbo].[{viewName}]");
-			}
-			catch (Exception ex)
-			{
-				return $"Error removing view: {ex.Message}";
-			}
-		}
-		#endregion
-
-		#region Function
-		public IEnumerable<string> SelectFunctionNames()
-		{
-			return Select("name", "sys.objects", "type IN ('FN', 'IF', 'TF', 'FS', 'FT')", "name").Field("name");
-		}
-
-		public string CopyFunction(string source, string destination)
-		{
-			try
-			{
-				return Execute($@"DECLARE @sql NVARCHAR(MAX)
-   									SELECT @sql = OBJECT_DEFINITION(OBJECT_ID('{source}'))
-   									SET @sql = REPLACE(@sql, 'CREATE FUNCTION [dbo].[{source}]', 'CREATE FUNCTION [dbo].[{destination}]')
-   									SET @sql = REPLACE(@sql, 'ALTER FUNCTION', 'CREATE FUNCTION')
-   									EXEC sp_executesql @sql");
-			}
-			catch (Exception ex)
-			{
-				return $"Error copying function: {ex.Message}";
-			}
-		}
-
-		public string RemoveFunction(string functionName)
-		{
-			try
-			{
-				return Execute($@"IF OBJECT_ID('[dbo].[{functionName}]', 'FN') IS NOT NULL
-   									DROP FUNCTION [dbo].[{functionName}]");
-			}
-			catch (Exception ex)
-			{
-				return $"Error removing function: {ex.Message}";
-			}
-		}
-		#endregion
-
-		#region Procedure
-		public IEnumerable<string> SelectProcedureNames()
-		{
-			return Select("routine_name", "INFORMATION_SCHEMA.ROUTINES", "ROUTINE_TYPE = 'PROCEDURE'", "routine_name").Field("routine_name");
-		}
-
-		public IEnumerable<string> GetProcedureParameterNames(string procedureName)
-		{
-			return Select("ORDINAL_POSITION,PARAMETER_NAME", "INFORMATION_SCHEMA.PARAMETERS", $"SPECIFIC_NAME = '{procedureName}'", "ORDINAL_POSITION").Field("PARAMETER_NAME");
-		}
-
-		public DataTable ExecuteStoredProcedure(string procedureName, Dictionary<string, string>? parameters = null)
-		{
-			var dataTable = new DataTable();
-
-			using (var connection = new SqlConnection(GetConnectionString()))
-			{
-				using var command = new SqlCommand(procedureName, connection);
-				command.CommandType = CommandType.StoredProcedure;
-
-				if (parameters != null)
+				var keyword = GetObjectKeyword(type);
+				if (keyword.Length == 0)
 				{
-					foreach (var parameter in parameters)
+					return "이름 변경을 지원하지 않는 항목입니다.";
+				}
+
+				try
+				{
+					RenameObjectCore(type, source, destination, fixHeader: true);
+				}
+				catch (HeaderUpdateAbortedException)
+				{
+					// 머리 고치기 실패가 트랜잭션 전체를 끝내 버렸으면(XACT_ABORT, 교착 등) 이름만 다시 바꾼다.
+					RenameObjectCore(type, source, destination, fixHeader: false);
+				}
+
+				return string.Empty;
+			}
+			catch (Exception ex)
+			{
+				return ex.Message;
+			}
+		}
+
+		/// <summary>
+		/// 정의문 머리를 고치다 실패했고, 그 실패로 트랜잭션까지 끝나 이름 변경 전체가 되돌려졌다.
+		/// </summary>
+		private sealed class HeaderUpdateAbortedException(Exception inner) : Exception(inner.Message, inner);
+
+		private void RenameObjectCore(TreeNodeType type, SqlObjectName source, SqlObjectName destination, bool fixHeader)
+		{
+			using var connection = OpenConnection();
+			using var transaction = connection.BeginTransaction();
+			try
+			{
+				var module = type == TreeNodeType.TableNode || !fixHeader ? null : ReadModuleDefinition(connection, transaction, source);
+
+				using (var rename = new SqlCommand("EXEC sp_rename @objname, @newname, 'OBJECT'", connection, transaction))
+				{
+					rename.Parameters.Add(NameParameter("@objname", source.Quoted));
+					rename.Parameters.Add(NameParameter("@newname", destination.Name));
+					rename.ExecuteNonQuery();
+				}
+
+				if (module is { Definition.Length: > 0 } && !(type == TreeNodeType.ViewNode && HasIndexes(connection, transaction, destination)))
+				{
+					var alterStatement = SqlScript.ReplaceObjectName(module.Definition, destination, asAlter: true);
+					if (alterStatement != null)
 					{
-						command.Parameters.AddWithValue(parameter.Key, parameter.Value);
+						// 본문이 지금 스키마와 맞지 않아(지운 컬럼을 참조하는 등) ALTER가 실패해도 이름은 바꾼다.
+						// 머리에 옛 이름이 남지만 편집기는 열 때 실제 이름으로 고쳐 보여준다.
+						transaction.Save("RenameHeader");
+						try
+						{
+							ApplyModuleSettings(connection, transaction, module);
+							using var alter = new SqlCommand(alterStatement, connection, transaction);
+							alter.ExecuteNonQuery();
+						}
+						catch (SqlException headerError)
+						{
+							try
+							{
+								transaction.Rollback("RenameHeader");
+							}
+							catch (Exception)
+							{
+								throw new HeaderUpdateAbortedException(headerError);
+							}
+						}
 					}
 				}
 
-				using var adapter = new SqlDataAdapter(command);
-				connection.Open();
-				adapter.Fill(dataTable);
-			}
-
-			return dataTable;
-		}
-
-		public string CopyProcedure(string source, string destination)
-		{
-			try
-			{
-				return Execute($@"DECLARE @sql NVARCHAR(MAX)
-									SELECT @sql = OBJECT_DEFINITION(OBJECT_ID('{source}'))
-									SET @sql = REPLACE(@sql, 'CREATE PROCEDURE [dbo].[{source}]', 'CREATE PROCEDURE [dbo].[{destination}]')
-									SET @sql = REPLACE(@sql, 'ALTER PROCEDURE', 'CREATE PROCEDURE')
-									EXEC sp_executesql @sql");
-			}
-			catch (Exception ex)
-			{
-				return $"Error copying procedure: {ex.Message}";
-			}
-		}
-
-		public string RemoveProcedure(string procedureName)
-		{
-			try
-			{
-				return Execute($@"IF OBJECT_ID('[dbo].[{procedureName}]', 'P') IS NOT NULL
-									DROP PROCEDURE [dbo].[{procedureName}]");
-			}
-			catch (Exception ex)
-			{
-				return $"Error removing procedure: {ex.Message}";
-			}
-		}
-		#endregion
-
-		#region Object
-		public string GetObject(string objectName)
-		{
-			using var connection = new SqlConnection(GetConnectionString());
-			string query = $"SELECT OBJECT_DEFINITION(OBJECT_ID('{objectName}'))";
-			var command = new SqlCommand(query, connection);
-
-			try
-			{
-				connection.Open();
-
-				var result = command.ExecuteScalar();
-				if (result == null || result == DBNull.Value)
-				{
-					return string.Empty;
-				}
-
-				return (string)result;
+				transaction.Commit();
 			}
 			catch
 			{
+				RollbackQuietly(transaction);
 				throw;
 			}
 		}
-		#endregion
 
-		#region Etc
-		public IEnumerable<string> GetRecentlyModifiedItems(string periodHour)
+		private static bool HasIndexes(SqlConnection connection, SqlTransaction transaction, SqlObjectName name)
 		{
-			using var connection = new SqlConnection(GetConnectionString());
-			string query = $"DECLARE @ago DATETIME; SET @ago = DATEADD(HOUR, -{periodHour}, GETDATE()); SELECT 'Table' AS Type, name AS Name, modify_date AS ModDate FROM sys.tables WHERE modify_date >= @ago UNION ALL SELECT 'Procedure' AS Type, name AS Name, modify_date AS ModDate FROM sys.procedures WHERE modify_date >= @ago UNION ALL SELECT 'Function' AS Type, name AS Name, modify_date AS ModDate FROM sys.objects WHERE type_desc = 'SQL_SCALAR_FUNCTION' and modify_date >= @ago ORDER BY Type, Name;";
-			var command = new SqlCommand(query, connection);
+			using var command = new SqlCommand("SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(@name) AND index_id > 0", connection, transaction);
+			command.Parameters.Add(NameParameter("@name", name.Quoted));
+			return Convert.ToInt32(command.ExecuteScalar()) > 0;
+		}
 
+		private static void RollbackQuietly(SqlTransaction transaction)
+		{
 			try
 			{
-				connection.Open();
-				var reader = command.ExecuteReader();
-
-				var dataTable = new DataTable();
-				dataTable.Load(reader);
-				reader.Close();
-
-				return dataTable.Field("Name");
+				transaction.Rollback();
 			}
 			catch
 			{
-				throw;
+				// 연결이 끊겼으면 서버가 되돌린다. 원래 오류를 보여준다.
 			}
+		}
+
+		/// <summary>
+		/// 예전에는 IF OBJECT_ID('[dbo].[x]', 'FN') 조건을 걸어, 테이블 반환 함수나 dbo가 아닌 개체는
+		/// 실제로는 지우지 않으면서 성공으로 보고했다. 이제 그대로 DROP하고 실패하면 오류를 돌려준다.
+		/// </summary>
+		public string RemoveObject(TreeNodeType type, string name)
+		{
+			var keyword = GetObjectKeyword(type);
+			if (type is not (TreeNodeType.ViewNode or TreeNodeType.FunctionNode or TreeNodeType.ProcedureNode))
+			{
+				return "삭제를 지원하지 않는 항목입니다.";
+			}
+
+			return Execute($"DROP {keyword} {SqlObjectName.FromDisplayName(name).Quoted}");
 		}
 		#endregion
 
@@ -1199,27 +1403,33 @@ WHERE fk.referenced_object_id = OBJECT_ID(@ReferencedTable)";
 		public string GetMergeQuery(string tableName)
 		{
 			var table = GetTableInfo(tableName);
-			var primaryKeyNames = GetTablePrimaryKeyNames(tableName);
-			var columnNames = table.Columns.Select(x => x.Name);
-			var nonKeyColumnNames = columnNames.Except(primaryKeyNames);
-			var columnNameSequence = string.Join(", ", columnNames);
-			var columnNameAlphaSequence = string.Join(", ", columnNames.Select(x => $"@{x}"));
-			var targetPrimaryKeyNames = string.Join(" and ", primaryKeyNames.Select(x => $"target.{x} = @{x}"));
-			var updateSetNonKeyColumnNames = string.Join(", ", nonKeyColumnNames.Select(x => $"{x} = @{x}"));
+			var name = table.ObjectName.Quoted;
+			var columns = table.Columns.Where(x => x.IsWritable || x.IsKey).ToList();
+			var keyNames = table.KeyColumns.Select(x => x.Name).ToList();
+			var nonKeyColumns = columns.Where(x => !x.IsKey && x.IsWritable).ToList();
+
+			var columnNameSequence = string.Join(", ", columns.Select(x => SqlObjectName.Quote(x.Name)));
+			var parameterSequence = string.Join(", ", columns.Select(x => $"@{x.Name}"));
+			var keyCondition = string.Join(" and ", keyNames.Select(x => $"target.{SqlObjectName.Quote(x)} = @{x}"));
+			var updateSet = string.Join(", ", nonKeyColumns.Select(x => $"{SqlObjectName.Quote(x.Name)} = @{x.Name}"));
+			var insertColumns = columns.Where(x => x.IsWritable).ToList();
 
 			var builder = new StringBuilder();
-			builder.AppendLine($"MERGE {tableName} AS target");
-			builder.AppendLine($"USING ( VALUES ( {columnNameAlphaSequence} ) )");
+			builder.AppendLine($"MERGE {name} AS target");
+			builder.AppendLine($"USING ( VALUES ( {parameterSequence} ) )");
 			builder.AppendLine($"AS source ( {columnNameSequence} )");
-			builder.AppendLine($"ON ( {targetPrimaryKeyNames} )");
+			builder.AppendLine($"ON ( {keyCondition} )");
 			builder.AppendLine($"WHEN MATCHED AND @vi_act = 'd' THEN");
 			builder.AppendLine($"	DELETE");
-			builder.AppendLine($"WHEN MATCHED THEN");
-			builder.AppendLine($"	UPDATE SET");
-			builder.AppendLine($"	{updateSetNonKeyColumnNames}");
+			if (nonKeyColumns.Count > 0)
+			{
+				builder.AppendLine($"WHEN MATCHED THEN");
+				builder.AppendLine($"	UPDATE SET");
+				builder.AppendLine($"	{updateSet}");
+			}
 			builder.AppendLine($"WHEN NOT MATCHED THEN");
-			builder.AppendLine($"	INSERT ( {columnNameSequence} )");
-			builder.AppendLine($"	VALUES ( {columnNameAlphaSequence} );");
+			builder.AppendLine($"	INSERT ( {string.Join(", ", insertColumns.Select(x => SqlObjectName.Quote(x.Name)))} )");
+			builder.AppendLine($"	VALUES ( {string.Join(", ", insertColumns.Select(x => $"@{x.Name}"))} );");
 
 			return builder.ToString();
 		}
@@ -1227,112 +1437,124 @@ WHERE fk.referenced_object_id = OBJECT_ID(@ReferencedTable)";
 		public string GetCreateTableQuery(string tableName)
 		{
 			var table = GetTableInfo(tableName);
-			var primaryKeyConstraints = string.Join(',', table.Columns.Where(x => x.IsKey).Select(x => $"{x.Name} ASC"));
+			var name = table.ObjectName.Quoted;
 
 			var builder = new StringBuilder();
-			builder.AppendLine($"CREATE TABLE {tableName}");
+			builder.AppendLine($"CREATE TABLE {name}");
 			builder.AppendLine("(");
-			foreach (var column in table.Columns)
+			// 예전에는 IsKey로 NULL 여부를 정해 실제 NOT NULL 컬럼이 NULL로 나왔다.
+			builder.AppendLine(string.Join("," + Environment.NewLine, table.Columns.Select(column => $"	{SqlObjectName.Quote(column.Name)} {column.ToTypeString()} {(column.IsNotNull ? "NOT NULL" : "NULL")}")));
+			builder.AppendLine(")");
+			builder.AppendLine("go");
+
+			var keyColumns = table.KeyColumns.ToList();
+			if (keyColumns.Count > 0)
 			{
-				builder.AppendLine($"{column.Name} {column.ToTypeString()} {(column.IsKey ? "NOT NULL" : "NULL")},");
+				builder.AppendLine();
+				builder.AppendLine($"ALTER TABLE {name}");
+				builder.AppendLine($"ADD CONSTRAINT {SqlObjectName.Quote($"XPK_{table.Name}")} PRIMARY KEY NONCLUSTERED (");
+				builder.AppendLine(string.Join(", ", keyColumns.Select(x => $"{SqlObjectName.Quote(x.Name)} ASC")));
+				builder.AppendLine(")");
+				builder.AppendLine("go");
 			}
-			builder.AppendLine(")");
-			builder.AppendLine("go");
-			builder.AppendLine();
-			builder.AppendLine($"ALTER TABLE {tableName}");
-			builder.AppendLine($"ADD CONSTRAINT XPK_{tableName} PRIMARY KEY NONCLUSTERED (");
-			builder.AppendLine($"{primaryKeyConstraints}");
-			builder.AppendLine(")");
-			builder.AppendLine("go");
-
-			return builder.ToString();
-		}
-
-		public string GetCopyDataQuery(string sourceTableName, string destinationTableName)
-		{
-			var sourceTable = GetTableInfo(sourceTableName);
-			var destinationTable = GetTableInfo(destinationTableName);
-			var sourceTableColumnNameSequence = string.Join(',', sourceTable.Columns.Select(x => x.Name));
-			var destinationTableColumnNameSequence = string.Join(',', destinationTable.Columns.Select(x => x.Name));
-
-			var builder = new StringBuilder();
-			builder.AppendLine($"INSERT INTO {destinationTableName}");
-			builder.AppendLine($"({destinationTableColumnNameSequence})");
-			builder.AppendLine($"SELECT {sourceTableColumnNameSequence}");
-			builder.AppendLine($"FROM {sourceTableName}");
 
 			return builder.ToString();
 		}
 
 		/// <summary>
-		/// 여러 SQL 쿼리를 실행하고 모든 결과셋과 메시지를 반환
+		/// 두 테이블에 공통으로 있는 컬럼만 이름으로 맞춰 복사한다.
+		/// 예전에는 양쪽 컬럼 목록을 각자 나열해, 컬럼 순서나 구성이 다르면 엉뚱한 컬럼에 값이 들어갔다.
 		/// </summary>
-		public MultipleQueryResult ExecuteMultipleQueries(string query)
+		public string GetCopyDataQuery(string sourceTableName, string destinationTableName)
+		{
+			var sourceTable = GetTableInfo(sourceTableName);
+			var destinationTable = GetTableInfo(destinationTableName);
+
+			var columns = destinationTable.Columns
+				.Where(x => x.IsWritable && sourceTable.FindColumn(x.Name) != null)
+				.Select(x => SqlObjectName.Quote(x.Name))
+				.ToList();
+
+			if (columns.Count == 0)
+			{
+				return $"-- {sourceTableName}와(과) {destinationTableName}에 공통 컬럼이 없습니다.";
+			}
+
+			var columnSequence = string.Join(", ", columns);
+
+			var builder = new StringBuilder();
+			builder.AppendLine($"INSERT INTO {destinationTable.ObjectName.Quoted}");
+			builder.AppendLine($"({columnSequence})");
+			builder.AppendLine($"SELECT {columnSequence}");
+			builder.AppendLine($"FROM {sourceTable.ObjectName.Quoted}");
+
+			return builder.ToString();
+		}
+
+		/// <summary>
+		/// 여러 SQL 쿼리를 실행하고 모든 결과셋과 메시지를 반환(F5, 테이블 탭 조회).
+		/// GO로 나뉜 배치는 같은 연결에서 순서대로 실행하고, 실패하면 거기서 멈춘다.
+		/// 시간 제한 없이 실행하고 취소 토큰으로 멈춘다. 끝났을 때 열린 트랜잭션은 롤백하고 RolledBackTransactionCount에 남긴다.
+		/// </summary>
+		public MultipleQueryResult ExecuteMultipleQueries(string query, CancellationToken cancellationToken = default)
 		{
 			var results = new MultipleQueryResult();
+			var batches = SqlScript.SplitBatches(query);
+			if (batches.Count == 0)
+			{
+				return results;
+			}
 
+			var index = 0;
+			SqlConnection? connection = null;
 			try
 			{
-				using var connection = new SqlConnection(GetConnectionString());
+				connection = new SqlConnection(GetConnectionString());
 
-				// InfoMessage 이벤트 핸들러 설정
 				connection.InfoMessage += (sender, e) =>
 				{
-					if (e.Errors != null)
+					foreach (SqlError error in e.Errors)
 					{
-						foreach (SqlError error in e.Errors)
-						{
-							results.Messages.Add(error.Message);
-						}
+						results.Messages.Add(error.Message);
 					}
 				};
 
-				using var command = new SqlCommand(query, connection);
-				command.CommandType = CommandType.Text;
-
 				connection.Open();
 
-				using var reader = command.ExecuteReader();
-
-				// 모든 결과셋 처리
-				do
+				for (; index < batches.Count; index++)
 				{
-					var table = new DataTable();
+					cancellationToken.ThrowIfCancellationRequested();
 
-					if (reader.FieldCount == 0)
-					{
-						continue;
-					}
+					using var command = CreateUserCommand(batches[index], connection);
+					using var registration = cancellationToken.Register(static state => ((SqlCommand)state!).Cancel(), command);
+					using var reader = command.ExecuteReader();
 
-					// 각 결과셋을 수동으로 처리
-					if (!reader.IsClosed && reader.FieldCount > 0)
+					do
 					{
-						// 컬럼 정보 추가
-						for (int i = 0; i < reader.FieldCount; i++)
+						if (reader.FieldCount == 0)
 						{
-							var columnName = reader.GetName(i);
-							var columnType = reader.GetFieldType(i);
-							table.Columns.Add(columnName, columnType);
+							continue;
 						}
 
-						// 데이터 행 추가
-						while (reader.Read())
-						{
-							var row = table.NewRow();
-							for (int i = 0; i < reader.FieldCount; i++)
-							{
-								row[i] = reader.IsDBNull(i) ? DBNull.Value : reader.GetValue(i);
-							}
-							table.Rows.Add(row);
-						}
-					}
+						results.Tables.Add(ReadTable(reader));
+					} while (reader.NextResult());
 
-					results.Tables.Add(table);
-				} while (!reader.IsClosed && reader.NextResult());
+					if (reader.RecordsAffected > 0)
+					{
+						results.RecordsAffected += reader.RecordsAffected;
+					}
+				}
 			}
 			catch (Exception ex)
 			{
-				results.ErrorMessage = ex.Message;
+				results.IsCancelled = cancellationToken.IsCancellationRequested;
+				var message = results.IsCancelled ? CancelledMessage : ex.Message;
+				results.ErrorMessage = batches.Count > 1 && index < batches.Count ? $"[배치 {index + 1}/{batches.Count}] {message}" : message;
+			}
+			finally
+			{
+				results.RolledBackTransactionCount = RollbackOpenTransactions(connection);
+				connection?.Dispose();
 			}
 
 			return results;
@@ -1348,8 +1570,51 @@ WHERE fk.referenced_object_id = OBJECT_ID(@ReferencedTable)";
 		public List<DataTable> Tables { get; set; } = new();
 		public List<string> Messages { get; set; } = new();
 		public string ErrorMessage { get; set; } = string.Empty;
+		public int RecordsAffected { get; set; }
+
+		/// <summary>
+		/// 취소 토큰으로 멈췄는지. ErrorMessage에도 취소 안내가 들어 있다.
+		/// </summary>
+		public bool IsCancelled { get; set; }
+
+		/// <summary>
+		/// 실행이 끝났을 때 열려 있어 롤백한 트랜잭션 수준(@@TRANCOUNT). 0이면 없었고, -1이면 정리하지 못했다.
+		/// </summary>
+		public int RolledBackTransactionCount { get; set; }
+
+		/// <summary>
+		/// 트랜잭션을 롤백했거나 정리하지 못했을 때의 안내. 없으면 빈 문자열.
+		/// </summary>
+		public string TransactionWarning => SqlManager.GetTransactionWarning(RolledBackTransactionCount);
+
 		public bool HasError => !string.IsNullOrEmpty(ErrorMessage);
 		public bool HasTables => Tables.Any();
 		public bool HasMessages => Messages.Any();
+	}
+
+	/// <summary>
+	/// 프로시저/함수/뷰의 정의문과, 만들 때의 SET 설정(sys.sql_modules). 암호화된 개체는 Definition이 빈 문자열이다.
+	/// </summary>
+	public sealed record SqlModuleDefinition(string Definition, bool UsesAnsiNulls, bool UsesQuotedIdentifier);
+
+	public sealed class TableSaveResult
+	{
+		public bool Success { get; private init; }
+		public string Message { get; private init; } = string.Empty;
+		public int Inserted { get; private init; }
+		public int Updated { get; private init; }
+		public int Deleted { get; private init; }
+		public bool HasChanges => Inserted + Updated + Deleted > 0;
+
+		public static TableSaveResult Ok(int inserted, int updated, int deleted) => new()
+		{
+			Success = true,
+			Inserted = inserted,
+			Updated = updated,
+			Deleted = deleted,
+			Message = $"I: {inserted}, U: {updated}, D: {deleted}"
+		};
+
+		public static TableSaveResult Fail(string message) => new() { Success = false, Message = message };
 	}
 }

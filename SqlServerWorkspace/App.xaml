@@ -5,7 +5,8 @@
              xmlns:converter="clr-namespace:SqlServerWorkspace.Converters"
              xmlns:DataModel="clr-namespace:SqlServerWorkspace.DataModels"
              xmlns:sys="clr-namespace:System;assembly=mscorlib"
-             StartupUri="MainWindow.xaml">
+             StartupUri="MainWindow.xaml"
+             ShutdownMode="OnMainWindowClose">
     <Application.Resources>
 
         <!-- Colors -->
@@ -19,14 +20,29 @@
         <SolidColorBrush x:Key="ErrorColor" Color="#ED3161"/>
 
         <SolidColorBrush x:Key="IconStroke" Color="#FFFFFF"/>
-        <SolidColorBrush x:Key="InputGestureForeground" Color="#DDDDDD"/>
-        <SolidColorBrush x:Key="TitleBarForeground" Color="#FFFFFF"/>
-        <SolidColorBrush x:Key="TitleBarBackground" Color="#000000"/>
-        <SolidColorBrush x:Key="TitleBarMouseOver" Color="#777777"/>
-        <SolidColorBrush x:Key="SelectedBackground" Color="#444D56"/>
+        <SolidColorBrush x:Key="InputGestureForeground" Color="#9A9A9A"/>
+        <SolidColorBrush x:Key="TitleBarForeground" Color="#E8E8E8"/>
+        <SolidColorBrush x:Key="TitleBarBackground" Color="#1F1F1F"/>
+        <SolidColorBrush x:Key="TitleBarMouseOver" Color="#3E3E42"/>
+        <SolidColorBrush x:Key="SelectedBackground" Color="#3E3553"/>
 
-        <FontFamily x:Key="BaseFont">Meiryo UI</FontFamily>
-        <sys:Double x:Key="BaseFontSize">12.5</sys:Double>
+        <!-- 표면/테두리/상태 색. 패널 머리글과 도구 모음은 PanelBackground, 입력/버튼은 ControlBackground -->
+        <SolidColorBrush x:Key="PanelBackground" Color="#252526"/>
+        <SolidColorBrush x:Key="ControlBackground" Color="#2D2D30"/>
+        <SolidColorBrush x:Key="ControlHoverBackground" Color="#3E3E42"/>
+        <SolidColorBrush x:Key="DarkBorder" Color="#3F3F46"/>
+        <SolidColorBrush x:Key="HoverBackground" Color="#2A2D2E"/>
+        <SolidColorBrush x:Key="AccentSoftBackground" Color="#3E3553"/>
+        <SolidColorBrush x:Key="MutedForeground" Color="#9A9A9A"/>
+        <SolidColorBrush x:Key="GridLineBrush" Color="#2F2F33"/>
+        <SolidColorBrush x:Key="AlternateRowBackground" Color="#232325"/>
+        <SolidColorBrush x:Key="NullForeground" Color="#7A7A7A"/>
+        <SolidColorBrush x:Key="RunningBackground" Color="#5B3F7E"/>
+
+        <!-- 기본 글꼴은 Proxima Nova. 없는 PC에서는 Segoe UI로, 한글은 맑은 고딕으로 그린다(글자마다 앞에서부터 있는 글꼴을 쓴다).
+             예전 Meiryo UI(일본어 글꼴)는 역슬래시(\)를 엔화 기호(¥)로 그려 경로나 ESCAPE 문자가 틀려 보였다. -->
+        <FontFamily x:Key="BaseFont">Proxima Nova, Segoe UI, Malgun Gothic</FontFamily>
+        <sys:Double x:Key="BaseFontSize">13</sys:Double>
 
         <!-- Gradient -->
         <LinearGradientBrush x:Key="PrimeGradientBrush" StartPoint="0,0" EndPoint="0,1">
@@ -52,18 +68,67 @@
             <Setter Property="VerticalAlignment" Value="Center" />
         </Style>
         
+        <!-- 마우스를 올렸을 때 글자를 굵게 바꾸지 않는다(폭이 달라져 줄마다 레이아웃을 다시 계산했다). 강조는 항목 배경으로 한다. -->
         <Style TargetType="{x:Type TextBlock}" x:Key="TreeViewText">
             <Setter Property="FontFamily" Value="{StaticResource BaseFont}" />
             <Setter Property="FontSize" Value="13.5" />
-            <Setter Property="Height" Value="20" />
-            <Setter Property="Foreground" Value="#F1F1F1" />
+            <Setter Property="Foreground" Value="#E8E8E8" />
             <Setter Property="Background" Value="Transparent" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+
+        <!-- 트리 이름 옆의 흐린 보조 표시(목록 노드의 개체 수 등). 비어 있으면 숨긴다. -->
+        <Style TargetType="{x:Type TextBlock}" x:Key="TreeViewBadge">
+            <Setter Property="FontFamily" Value="{StaticResource BaseFont}" />
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="Foreground" Value="{StaticResource MutedForeground}" />
+            <Setter Property="Margin" Value="7,1,0,0" />
+            <Setter Property="VerticalAlignment" Value="Center" />
             <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Foreground" Value="{StaticResource SswColor}"/>
-                    <Setter Property="FontWeight" Value="Bold"/>
+                <DataTrigger Binding="{Binding Badge}" Value="">
+                    <Setter Property="Visibility" Value="Collapsed" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- 결과/테이블 그리드의 셀 글자. 숫자는 오른쪽, 나머지는 왼쪽 정렬. NULL은 흐린 기울임꼴(Tag=True). -->
+        <Style TargetType="{x:Type TextBlock}" x:Key="GridCellText">
+            <Setter Property="Margin" Value="6,0" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="HorizontalAlignment" Value="Left" />
+            <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+            <Style.Triggers>
+                <Trigger Property="Tag">
+                    <Trigger.Value>
+                        <sys:Boolean>True</sys:Boolean>
+                    </Trigger.Value>
+                    <Setter Property="Foreground" Value="{StaticResource NullForeground}" />
+                    <Setter Property="FontStyle" Value="Italic" />
                 </Trigger>
             </Style.Triggers>
+        </Style>
+
+        <Style TargetType="{x:Type TextBlock}" x:Key="GridCellNumber" BasedOn="{StaticResource GridCellText}">
+            <Setter Property="HorizontalAlignment" Value="Right" />
+        </Style>
+
+        <!-- 대화상자 입력란 앞의 이름(흐린 글자, 왼쪽 정렬) -->
+        <Style TargetType="{x:Type TextBlock}" x:Key="DialogLabel">
+            <Setter Property="FontFamily" Value="{StaticResource BaseFont}" />
+            <Setter Property="FontSize" Value="{StaticResource BaseFontSize}" />
+            <Setter Property="Foreground" Value="{StaticResource MutedForeground}" />
+            <Setter Property="HorizontalAlignment" Value="Left" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Margin" Value="0,0,14,0" />
+        </Style>
+
+        <!-- 입력란 아래의 짧은 도움말 -->
+        <Style TargetType="{x:Type TextBlock}" x:Key="DialogHint">
+            <Setter Property="FontFamily" Value="{StaticResource BaseFont}" />
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="Foreground" Value="{StaticResource NullForeground}" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="Margin" Value="0,0,0,6" />
         </Style>
 
         <Style TargetType="{x:Type TextBlock}" x:Key="StatusText">
@@ -80,16 +145,17 @@
             <Setter Property="FontSize" Value="{StaticResource BaseFontSize}" />
             <Setter Property="Foreground" Value="#F1F1F1" />
             <Setter Property="Background" Value="Transparent" />
-            <Setter Property="BorderBrush" Value="#666" />
+            <Setter Property="BorderBrush" Value="#55555B" />
             <Setter Property="BorderThickness" Value="0 0 0 1" />
             <Setter Property="VerticalContentAlignment" Value="Center" />
             <Setter Property="CaretBrush" Value="{StaticResource SswColor}" />
+            <Setter Property="SelectionBrush" Value="{StaticResource SswColor2}" />
             <Style.Triggers>
-                <Trigger Property="TextBox.IsMouseOver" Value="True">
-                    <Setter Property="BorderBrush" Value="{StaticResource SswColor}" />
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="BorderBrush" Value="#8A8A90" />
                 </Trigger>
-                <Trigger Property="TextBox.IsMouseOver" Value="False">
-                    <Setter Property="BorderBrush" Value="#666" />
+                <Trigger Property="IsKeyboardFocused" Value="True">
+                    <Setter Property="BorderBrush" Value="{StaticResource SswColor}" />
                 </Trigger>
             </Style.Triggers>
         </Style>
@@ -212,24 +278,27 @@
             </Setter>
         </Style>
         
+        <!-- 기본 버튼: 어두운 면 + 얇은 테두리. 예전에는 아주 굵은 보라색 글자에 보라색 테두리라 화면이 무거워 보였다. -->
         <Style TargetType="{x:Type Button}">
             <Setter Property="FontFamily" Value="{StaticResource BaseFont}" />
             <Setter Property="FontSize" Value="{StaticResource BaseFontSize}" />
-            <Setter Property="FontWeight" Value="UltraBold" />
-            <Setter Property="Background" Value="Transparent" />
-            <Setter Property="Foreground" Value="{StaticResource SswColor}" />
-            <Setter Property="Padding" Value="5" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Background" Value="{StaticResource ControlBackground}" />
+            <Setter Property="BorderBrush" Value="{StaticResource DarkBorder}" />
+            <Setter Property="Foreground" Value="#E8E8E8" />
+            <Setter Property="Padding" Value="10,3" />
             <Setter Property="Margin" Value="3" />
+            <Setter Property="Cursor" Value="Hand" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="{x:Type Button}">
                         <Border Name="Border"
                                 CornerRadius="3"
                                 Background="{TemplateBinding Background}"
-                                BorderBrush="{StaticResource SswColor}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
                                 BorderThickness="1">
-                            <TextBlock Name="TextBlock" 
-                                  Text="{TemplateBinding Content}" 
+                            <TextBlock Name="TextBlock"
+                                  Text="{TemplateBinding Content}"
                                   Margin="{TemplateBinding Padding}"
                                   Foreground="{TemplateBinding Foreground}"
                                   HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
@@ -237,8 +306,51 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Border" Property="Background" Value="{StaticResource SswColor}" />
+                                <Setter TargetName="Border" Property="Background" Value="{StaticResource ControlHoverBackground}" />
+                                <Setter TargetName="Border" Property="BorderBrush" Value="{StaticResource SswColor}" />
                                 <Setter TargetName="TextBlock" Property="Foreground" Value="White" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Border" Property="Background" Value="{StaticResource AccentSoftBackground}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Border" Property="Opacity" Value="0.45" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 대화상자의 주 동작(OK 등). 보라 면 + 흰 글자로 다른 버튼과 구분한다. -->
+        <Style TargetType="{x:Type Button}" x:Key="PrimaryButton" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Background" Value="{StaticResource SswColor2}" />
+            <Setter Property="BorderBrush" Value="{StaticResource SswColor2}" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border Name="Border"
+                                CornerRadius="3"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="1">
+                            <TextBlock Text="{TemplateBinding Content}"
+                                  Margin="{TemplateBinding Padding}"
+                                  Foreground="{TemplateBinding Foreground}"
+                                  HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                  VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Border" Property="Background" Value="#AD7BD8" />
+                                <Setter TargetName="Border" Property="BorderBrush" Value="{StaticResource SswColor}" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Border" Property="Background" Value="#86529F" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Border" Property="Opacity" Value="0.45" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -283,7 +395,8 @@
         <Style TargetType="{x:Type Button}" x:Key="DataGridButton">
             <Setter Property="FontFamily" Value="{StaticResource BaseFont}" />
             <Setter Property="FontSize" Value="{StaticResource BaseFontSize}" />
-            <Setter Property="FontWeight" Value="UltraBold" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="Foreground" Value="{StaticResource SswColor}" />
             <Setter Property="Padding" Value="1" />
@@ -311,37 +424,76 @@
             </Setter>
         </Style>
 
+        <!-- 도구 모음 버튼(테이블 탭 위쪽): 평평한 글자 버튼, 마우스를 올리면 배경만 밝아진다. -->
         <Style TargetType="{x:Type Button}" x:Key="HorizontalButton">
             <Setter Property="FontFamily" Value="{StaticResource BaseFont}" />
             <Setter Property="FontSize" Value="{StaticResource BaseFontSize}" />
-            <Setter Property="FontWeight" Value="UltraBold" />
+            <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="Background" Value="Transparent" />
-            <Setter Property="Foreground" Value="{StaticResource SswColor}" />
-            <Setter Property="Padding" Value="5" />
-            <Setter Property="Margin" Value="0" />
+            <Setter Property="Foreground" Value="#D4D4D4" />
+            <Setter Property="Padding" Value="12,0" />
+            <Setter Property="Margin" Value="0,3,2,3" />
+            <Setter Property="Cursor" Value="Hand" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="{x:Type Button}">
                         <Border Name="Border"
-                                Background="{TemplateBinding Background}"
-                                BorderBrush="{StaticResource SswColor}"
-                                BorderThickness="0 0 1 0">
-                            <TextBlock Name="TextBlock" 
-                                       Text="{TemplateBinding Content}" 
+                                CornerRadius="3"
+                                Background="{TemplateBinding Background}">
+                            <TextBlock Name="TextBlock"
+                                       Text="{TemplateBinding Content}"
                                        Margin="{TemplateBinding Padding}"
                                        Foreground="{TemplateBinding Foreground}"
-                                       HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                       VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                                       HorizontalAlignment="Center"
+                                       VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Border" Property="Background" Value="{StaticResource SswColor}" />
+                                <Setter TargetName="Border" Property="Background" Value="{StaticResource ControlHoverBackground}" />
                                 <Setter TargetName="TextBlock" Property="Foreground" Value="White" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Border" Property="Background" Value="{StaticResource AccentSoftBackground}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Border" Property="Opacity" Value="0.4" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+        </Style>
+
+        <!-- 자주 쓰는 동작(Run/Save)은 강조색 글자 -->
+        <Style TargetType="{x:Type Button}" x:Key="PrimaryToolbarButton" BasedOn="{StaticResource HorizontalButton}">
+            <Setter Property="Foreground" Value="{StaticResource SswColor}" />
+        </Style>
+
+        <!-- 어두운 그리드 셀. 배경은 투명(행 배경의 줄무늬가 보이게), 내용은 셀 너비를 채우고 글자 정렬은 열 스타일(GridCellText/Number)이 정한다.
+             예전에는 모든 셀을 가운데 정렬하고 선택 색이 배경보다 어두워(#121212) 어느 셀이 선택됐는지 잘 보이지 않았다. -->
+        <Style TargetType="{x:Type DataGridCell}" x:Key="DarkDataGridCell">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{StaticResource DarkForeground}"/>
+            <Setter Property="BorderBrush" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="DataGridCell">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+                            <ContentPresenter x:Name="PART_ContentPresenter" HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsSelected" Value="True">
+                    <Setter Property="Background" Value="{StaticResource AccentSoftBackground}"/>
+                    <Setter Property="Foreground" Value="White"/>
+                </Trigger>
+                <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                    <Setter Property="BorderBrush" Value="{StaticResource SswColor2}"/>
+                </Trigger>
+            </Style.Triggers>
         </Style>
 
         <Style TargetType="{x:Type DataGrid}" x:Key="LightDataGrid">
@@ -400,17 +552,25 @@
             </Setter>
         </Style>
 
+        <!-- 테이블 탭 편집 그리드. 컬럼도 가상화한다: 예전에는 화면에 보이지 않는 컬럼의 셀까지 모두 만들어,
+             컬럼이 수백 개인 테이블은 한 페이지 스크롤에 0.2초씩 걸렸다. -->
         <Style TargetType="{x:Type DataGrid}" x:Key="DarkDataGrid">
             <Setter Property="FontFamily" Value="{StaticResource BaseFont}" />
             <Setter Property="FontSize" Value="{StaticResource BaseFontSize}" />
             <Setter Property="Background" Value="{StaticResource DarkBackground}"/>
             <Setter Property="RowBackground" Value="{StaticResource DarkBackground}"/>
+            <Setter Property="AlternatingRowBackground" Value="{StaticResource AlternateRowBackground}"/>
+            <Setter Property="AlternationCount" Value="2"/>
             <Setter Property="Foreground" Value="{StaticResource DarkForeground}"/>
             <Setter Property="SelectionUnit" Value="CellOrRowHeader" />
             <Setter Property="HeadersVisibility" Value="All"/>
-            <Setter Property="HorizontalGridLinesBrush" Value="#565656" />
-            <Setter Property="VerticalGridLinesBrush" Value="#565656" />
-            <Setter Property="RowHeight" Value="26"/>
+            <Setter Property="HorizontalGridLinesBrush" Value="{StaticResource GridLineBrush}" />
+            <Setter Property="VerticalGridLinesBrush" Value="{StaticResource GridLineBrush}" />
+            <Setter Property="RowHeight" Value="24"/>
+            <Setter Property="EnableRowVirtualization" Value="True"/>
+            <Setter Property="EnableColumnVirtualization" Value="True"/>
+            <Setter Property="VirtualizingPanel.IsVirtualizing" Value="True"/>
+            <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/>
             <Setter Property="CanUserAddRows" Value="True"/>
             <Setter Property="CanUserDeleteRows" Value="True"/>
             <Setter Property="AutoGenerateColumns" Value="False"/>
@@ -509,30 +669,30 @@
             <Setter Property="RowHeaderStyle">
                 <Setter.Value>
                     <Style TargetType="{x:Type DataGridRowHeader}">
-                        <Setter Property="Background" Value="#1F1F1F" />
-                        <Setter Property="Foreground" Value="{StaticResource DarkForeground}" />
-                        <Setter Property="BorderBrush" Value="#565656" />
-                        <Setter Property="BorderThickness" Value="0,0,0,1" />
-                        <Setter Property="Padding" Value="5 0" />
+                        <Setter Property="Background" Value="{StaticResource PanelBackground}" />
+                        <Setter Property="Foreground" Value="{StaticResource MutedForeground}" />
+                        <Setter Property="BorderBrush" Value="{StaticResource GridLineBrush}" />
+                        <Setter Property="BorderThickness" Value="0,0,1,1" />
+                        <Setter Property="Padding" Value="6 0" />
                     </Style>
                 </Setter.Value>
             </Setter>
             <Setter Property="ColumnHeaderStyle">
                 <Setter.Value>
                     <Style TargetType="{x:Type DataGridColumnHeader}">
-                        <Setter Property="Background" Value="#1F1F1F"/>
+                        <Setter Property="Background" Value="{StaticResource PanelBackground}"/>
                         <Setter Property="Foreground" Value="{StaticResource DarkForeground}"/>
                         <Setter Property="HorizontalContentAlignment" Value="Center"/>
                         <Setter Property="VerticalContentAlignment" Value="Center"/>
-                        <Setter Property="BorderBrush" Value="#565656"/>
-                        <Setter Property="BorderThickness" Value="0,0,1,0"/>
-                        <Setter Property="Padding" Value="5"/>
+                        <Setter Property="BorderBrush" Value="{StaticResource DarkBorder}"/>
+                        <Setter Property="BorderThickness" Value="0,0,1,1"/>
+                        <Setter Property="Padding" Value="6,4"/>
                         <Setter Property="ContentTemplate">
                             <Setter.Value>
                                 <DataTemplate>
                                     <TextBlock TextWrapping="Wrap" Height="54" TextAlignment="Center">
                                         <TextBlock.Inlines>
-                                            <Run Text="{Binding Path=[0]}" FontWeight="Bold" Foreground="{StaticResource SswColor}">
+                                            <Run Text="{Binding Path=[0]}" FontWeight="SemiBold" Foreground="{StaticResource SswColor}">
                                                 <Run.Style>
                                                     <Style TargetType="Run">
                                                         <Style.Triggers>
@@ -545,9 +705,9 @@
                                                 </Run.Style>
                                             </Run>
                                             <LineBreak />
-                                            <Run Text="{Binding Path=[1]}" Foreground="#CACACA"/>
+                                            <Run Text="{Binding Path=[1]}" Foreground="#C8C8C8"/>
                                             <LineBreak />
-                                            <Run Text="{Binding Path=[3]}" Foreground="#909090"/>
+                                            <Run Text="{Binding Path=[3]}" Foreground="{StaticResource MutedForeground}"/>
                                         </TextBlock.Inlines>
                                     </TextBlock>
                                 </DataTemplate>
@@ -556,86 +716,45 @@
                     </Style>
                 </Setter.Value>
             </Setter>
-            <Setter Property="CellStyle">
-                <Setter.Value>
-                    <Style TargetType="{x:Type DataGridCell}">
-                        <Setter Property="Background" Value="#282828" />
-                        <Setter Property="Foreground" Value="{StaticResource DarkForeground}"/>
-                        <Setter Property="BorderBrush" Value="Transparent" />
-                        <Setter Property="BorderThickness" Value="0" />
-                        <Setter Property="Template">
-                            <Setter.Value>
-                                <ControlTemplate TargetType="DataGridCell">
-                                    <Grid Background="{TemplateBinding Background}">
-                                        <ContentPresenter x:Name="PART_ContentPresenter" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="3"/>
-                                    </Grid>
-                                </ControlTemplate>
-                            </Setter.Value>
-                        </Setter>
-                        <Style.Triggers>
-                            <Trigger Property="IsSelected" Value="True">
-                                <Setter Property="Background" Value="#121212"/>
-                                <Setter Property="Foreground" Value="{StaticResource DarkForeground}"/>
-                            </Trigger>
-                        </Style.Triggers>
-                    </Style>
-                </Setter.Value>
-            </Setter>
+            <Setter Property="CellStyle" Value="{StaticResource DarkDataGridCell}"/>
         </Style>
 
+        <!-- 결과/읽기 전용 그리드. 행과 컬럼을 모두 가상화한다(결과 컬럼이 많으면 화면 밖 셀까지 만들어 느렸다). -->
         <Style TargetType="{x:Type DataGrid}" x:Key="DarkDataGridSimple">
             <Setter Property="FontFamily" Value="{StaticResource BaseFont}" />
             <Setter Property="FontSize" Value="{StaticResource BaseFontSize}" />
             <Setter Property="Background" Value="{StaticResource DarkBackground}"/>
             <Setter Property="RowBackground" Value="{StaticResource DarkBackground}"/>
+            <Setter Property="AlternatingRowBackground" Value="{StaticResource AlternateRowBackground}"/>
+            <Setter Property="AlternationCount" Value="2"/>
             <Setter Property="Foreground" Value="{StaticResource DarkForeground}"/>
             <Setter Property="SelectionUnit" Value="CellOrRowHeader" />
             <Setter Property="HeadersVisibility" Value="Column"/>
-            <Setter Property="HorizontalGridLinesBrush" Value="#565656" />
-            <Setter Property="VerticalGridLinesBrush" Value="#565656" />
-            <Setter Property="RowHeight" Value="26"/>
+            <Setter Property="HorizontalGridLinesBrush" Value="{StaticResource GridLineBrush}" />
+            <Setter Property="VerticalGridLinesBrush" Value="{StaticResource GridLineBrush}" />
+            <Setter Property="RowHeight" Value="24"/>
             <Setter Property="AutoGenerateColumns" Value="False"/>
             <Setter Property="IsReadOnly" Value="True"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="EnableRowVirtualization" Value="True"/>
+            <Setter Property="EnableColumnVirtualization" Value="True"/>
+            <Setter Property="VirtualizingPanel.IsVirtualizing" Value="True"/>
+            <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/>
             <Setter Property="ColumnHeaderStyle">
                 <Setter.Value>
                     <Style TargetType="{x:Type DataGridColumnHeader}">
-                        <Setter Property="Background" Value="#1F1F1F"/>
-                        <Setter Property="Foreground" Value="{StaticResource DarkForeground}"/>
-                        <Setter Property="HorizontalContentAlignment" Value="Center"/>
+                        <Setter Property="Background" Value="{StaticResource PanelBackground}"/>
+                        <Setter Property="Foreground" Value="#D8D8D8"/>
+                        <Setter Property="FontWeight" Value="SemiBold"/>
+                        <Setter Property="HorizontalContentAlignment" Value="Left"/>
                         <Setter Property="VerticalContentAlignment" Value="Center"/>
-                        <Setter Property="BorderBrush" Value="#565656"/>
-                        <Setter Property="BorderThickness" Value="0,0,1,0"/>
-                        <Setter Property="Padding" Value="5"/>
+                        <Setter Property="BorderBrush" Value="{StaticResource DarkBorder}"/>
+                        <Setter Property="BorderThickness" Value="0,0,1,1"/>
+                        <Setter Property="Padding" Value="7,5"/>
                     </Style>
                 </Setter.Value>
             </Setter>
-            <Setter Property="CellStyle">
-                <Setter.Value>
-                    <Style TargetType="{x:Type DataGridCell}">
-                        <Setter Property="Background" Value="#282828" />
-                        <Setter Property="Foreground" Value="{StaticResource DarkForeground}"/>
-                        <Setter Property="BorderBrush" Value="Transparent" />
-                        <Setter Property="BorderThickness" Value="0" />
-                        <Setter Property="Template">
-                            <Setter.Value>
-                                <ControlTemplate TargetType="DataGridCell">
-                                    <!--<TextBox Text="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=Content.Text, Mode=TwoWay, UpdateSourceTrigger=Default}"
-                                    HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Padding="0" BorderThickness="0" Background="{TemplateBinding Background}"/>-->
-                                    <Grid Background="{TemplateBinding Background}">
-                                        <ContentPresenter x:Name="PART_ContentPresenter" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="5"/>
-                                    </Grid>
-                                </ControlTemplate>
-                            </Setter.Value>
-                        </Setter>
-                        <Style.Triggers>
-                            <Trigger Property="IsSelected" Value="True">
-                                <Setter Property="Background" Value="#121212"/>
-                                <Setter Property="Foreground" Value="{StaticResource DarkForeground}"/>
-                            </Trigger>
-                        </Style.Triggers>
-                    </Style>
-                </Setter.Value>
-            </Setter>
+            <Setter Property="CellStyle" Value="{StaticResource DarkDataGridCell}"/>
         </Style>
 
         <Style x:Key="DarkExpandCollapseToggle" TargetType="ToggleButton">
@@ -679,7 +798,7 @@
                             <TextBlock Foreground="#eee" Grid.Column="1" Margin="15,0" HorizontalAlignment="Left" VerticalAlignment="Center" x:Name="_txt" Text="{Binding Header,RelativeSource={RelativeSource TemplatedParent}}" />
                             <Popup Placement="Bottom" x:Name="SubMenuPopup" AllowsTransparency="True"  Focusable="False" IsOpen="{TemplateBinding IsSubmenuOpen}" >
                                 <ScrollViewer ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                                    <Border Background="#888" Name="SubmenuBorder" BorderBrush="LightGray" BorderThickness="1" SnapsToDevicePixels="True"  >
+                                    <Border Background="{StaticResource PanelBackground}" Name="SubmenuBorder" BorderBrush="{StaticResource DarkBorder}" BorderThickness="1" Padding="0,2" SnapsToDevicePixels="True"  >
                                         <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
                                     </Border>
                                 </ScrollViewer>
@@ -687,8 +806,11 @@
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="true">
-                                <Setter TargetName="_border" Property="Background" Value="{StaticResource SswColor}"/>
+                                <Setter TargetName="_border" Property="Background" Value="{StaticResource ControlHoverBackground}"/>
                                 <Setter TargetName="_txt" Property="Foreground" Value="White"/>
+                            </Trigger>
+                            <Trigger Property="IsSubmenuOpen" Value="true">
+                                <Setter TargetName="_border" Property="Background" Value="{StaticResource ControlHoverBackground}"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="false">
                                 <Setter TargetName="_txt" Property="Foreground" Value="Gray"/>
@@ -718,7 +840,7 @@
                             <Path Visibility="Collapsed" x:Name="_path" Grid.Column="2" HorizontalAlignment="Right" Margin="5 13 5 0"  Data="M0,4 4,0 0,-4 z" Fill="{DynamicResource TitleBarForeground}"/>
                             <Popup Placement="Right" x:Name="SubMenuPopup" AllowsTransparency="True"  Focusable="False" IsOpen="{TemplateBinding IsSubmenuOpen}" >
                                 <ScrollViewer ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                                    <Border Background="#888" Name="SubmenuBorder" BorderBrush="LightGray" BorderThickness="1" SnapsToDevicePixels="True"  >
+                                    <Border Background="{StaticResource PanelBackground}" Name="SubmenuBorder" BorderBrush="{StaticResource DarkBorder}" BorderThickness="1" Padding="0,2" SnapsToDevicePixels="True"  >
                                         <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
                                     </Border>
                                 </ScrollViewer>
@@ -729,9 +851,8 @@
                                 <Setter TargetName="_path" Property="Visibility" Value="Visible"/>
                             </Trigger>
                             <Trigger Property="IsMouseOver" Value="true">
-                                <Setter TargetName="_border" Property="Background" Value="{StaticResource SswColor}"/>
+                                <Setter TargetName="_border" Property="Background" Value="{StaticResource AccentSoftBackground}"/>
                                 <Setter TargetName="_txt" Property="Foreground" Value="White"/>
-                                <Setter TargetName="_path" Property="Fill" Value="#333"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="false">
                                 <Setter TargetName="_txt" Property="Foreground" Value="Gray"/>
@@ -761,6 +882,31 @@
             </Setter>
         </Style>
 
+        <!-- 트리/그리드의 오른쪽 클릭 메뉴 항목 -->
+        <Style TargetType="{x:Type MenuItem}" x:Key="ContextMenuItem">
+            <Setter Property="Height" Value="28" />
+            <Setter Property="MinWidth" Value="180" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type MenuItem}">
+                        <Border x:Name="_border" Background="Transparent" Margin="3,0" CornerRadius="3">
+                            <TextBlock x:Name="_txt" Foreground="#E8E8E8" Margin="12,0,24,0" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                       Text="{Binding Header, RelativeSource={RelativeSource TemplatedParent}}" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="true">
+                                <Setter TargetName="_border" Property="Background" Value="{StaticResource AccentSoftBackground}"/>
+                                <Setter TargetName="_txt" Property="Foreground" Value="White"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="false">
+                                <Setter TargetName="_txt" Property="Foreground" Value="#6A6A6A"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <Style TargetType="Separator" x:Key="SubMenuSeparator">
             <Setter Property="Background" Value="#333"/>
             <Setter Property="Foreground" Value="#333"/>
@@ -769,13 +915,18 @@
         </Style>
 
         <Style TargetType="{x:Type ContextMenu}">
-            <Setter Property="ItemContainerStyle" Value="{StaticResource MainMenuItem}" />
+            <Setter Property="ItemContainerStyle" Value="{StaticResource ContextMenuItem}" />
+            <Setter Property="Background" Value="{StaticResource PanelBackground}" />
+            <Setter Property="BorderBrush" Value="{StaticResource DarkBorder}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="0,3" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="{x:Type ContextMenu}">
                         <Border Background="{TemplateBinding Background}"
                         BorderBrush="{TemplateBinding BorderBrush}"
-                        BorderThickness="{TemplateBinding BorderThickness}">
+                        BorderThickness="{TemplateBinding BorderThickness}"
+                        Padding="{TemplateBinding Padding}">
                             <StackPanel IsItemsHost="True" />
                         </Border>
                     </ControlTemplate>
@@ -783,20 +934,6 @@
             </Setter>
         </Style>
 
-        <Style TargetType="{x:Type ContextMenu}" x:Key="AvalonContextMenu">
-            <Setter Property="ItemContainerStyle" Value="{StaticResource AvalonMenuItem}" />
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="{x:Type ContextMenu}">
-                        <Border Background="{TemplateBinding Background}"
-                  BorderBrush="{TemplateBinding BorderBrush}"
-                  BorderThickness="{TemplateBinding BorderThickness}">
-                            <StackPanel IsItemsHost="True" />
-                        </Border>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
         <!--#endregion-->
         
         <!--#region ScrollViewer -->
@@ -813,7 +950,10 @@
                                 <RowDefinition />
                                 <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
-                            <ScrollContentPresenter Grid.ColumnSpan="2" Grid.RowSpan="2" />
+                            <!-- CanContentScroll을 넘기지 않으면 트리/결과 그리드/리스트의 가상화가 통째로 꺼진다.
+                                 Padding도 넘겨야 한다. TextBox는 Padding을 안쪽 ScrollViewer로 넘기는데, 예전에는 여기서 버려져
+                                 입력란의 Padding이 먹지 않았다(입력한 글자가 돋보기 아이콘 위에 겹쳐 그려졌다). -->
+                            <ScrollContentPresenter Grid.ColumnSpan="2" Grid.RowSpan="2" CanContentScroll="{TemplateBinding CanContentScroll}" Margin="{TemplateBinding Padding}" />
                             <ScrollBar Grid.Column="1" x:Name="PART_VerticalScrollBar" Value="{TemplateBinding VerticalOffset}" Maximum="{TemplateBinding ScrollableHeight}" ViewportSize="{TemplateBinding ViewportHeight}" Background="Transparent" Opacity="0.5" />
                             <ScrollBar Grid.Row="1" Orientation="Horizontal" x:Name="PART_HorizontalScrollBar" Value="{TemplateBinding HorizontalOffset}" Maximum="{TemplateBinding ScrollableWidth}" ViewportSize="{TemplateBinding ViewportWidth}" Background="Transparent" Opacity="0.5" />
                         </Grid>
@@ -961,43 +1101,41 @@
             </Setter>
         </Style>-->
 
+        <!-- 어두운 화면에 맞춘 체크박스. 예전에는 꺼진 상태가 밝은 회색 칸이라 어두운 화면에서 튀었다. -->
         <Style TargetType="{x:Type CheckBox}" x:Key="SswCheckBox">
             <Setter Property="Margin" Value="3,0" />
-            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontSize" Value="{StaticResource BaseFontSize}" />
+            <Setter Property="Foreground" Value="#E8E8E8" />
             <Setter Property="VerticalAlignment" Value="Center" />
             <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Cursor" Value="Hand" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="{x:Type CheckBox}">
                         <BulletDecorator Background="Transparent">
                             <BulletDecorator.Bullet>
-                                <Border x:Name="Border" Width="15" Height="15" CornerRadius="2" Background="#C0C0C0">
+                                <Border x:Name="Border" Width="15" Height="15" CornerRadius="3" Background="Transparent" BorderBrush="#8A8A90" BorderThickness="1.2">
                                     <Path x:Name="CheckMark" Width="10" Height="8" Margin="0" SnapsToDevicePixels="False" Fill="#FFFFFF" Data="M 0,4 L 3,7 L 10,0 L 8.5,0 L 3,5.5 L 1.5,4 Z" />
                                 </Border>
                             </BulletDecorator.Bullet>
-                            <ContentPresenter Margin="0" VerticalAlignment="Center" HorizontalAlignment="Left" RecognizesAccessKey="True"/>
+                            <ContentPresenter Margin="6,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left" RecognizesAccessKey="True"/>
                         </BulletDecorator>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsChecked" Value="false">
                                 <Setter TargetName="CheckMark" Property="Visibility" Value="Collapsed"/>
                             </Trigger>
+                            <Trigger Property="IsMouseOver" Value="true">
+                                <Setter TargetName="Border" Property="BorderBrush" Value="{StaticResource SswColor}" />
+                            </Trigger>
                             <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="Border" Property="Background" Value="{StaticResource SswColor}" />
+                                <Setter TargetName="Border" Property="Background" Value="{StaticResource SswColor2}" />
+                                <Setter TargetName="Border" Property="BorderBrush" Value="{StaticResource SswColor2}" />
                             </Trigger>
                             <Trigger Property="IsChecked" Value="{x:Null}">
                                 <Setter TargetName="CheckMark" Property="Data" Value="M 0 7 L 7 0" />
                             </Trigger>
-                            <Trigger Property="IsMouseOver" Value="true">
-                                <Setter TargetName="Border" Property="Background" Value="#808080" />
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="true">
-                                <Setter TargetName="Border" Property="Background" Value="#E0E0E0" />
-                                <Setter TargetName="Border" Property="BorderBrush" Value="#606060" />
-                            </Trigger>
                             <Trigger Property="IsEnabled" Value="false">
-                                <Setter TargetName="Border" Property="Background" Value="#EEEEEE" />
-                                <Setter TargetName="Border" Property="BorderBrush" Value="#AAAAAA" />
-                                <Setter Property="Foreground" Value="#888888"/>
+                                <Setter Property="Opacity" Value="0.45"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -1007,18 +1145,23 @@
 
         <!--#region ListBox -->
         <Style TargetType="{x:Type ListBoxItem}" x:Key="DarkListBoxItem">
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ListBoxItem">
                         <Border Name="_Border"
-                                Padding="2"
+                                Padding="6,3"
+                                CornerRadius="3"
                                 SnapsToDevicePixels="true"
                                 Background="Transparent">
-                            <ContentPresenter HorizontalAlignment="Left"/>
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"/>
                         </Border>
                         <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="true">
+                                <Setter TargetName="_Border" Property="Background" Value="{StaticResource HoverBackground}"/>
+                            </Trigger>
                             <Trigger Property="IsSelected" Value="true">
-                                <Setter TargetName="_Border" Property="Background" Value="#3D3D3D"/>
+                                <Setter TargetName="_Border" Property="Background" Value="{StaticResource SelectedBackground}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -1029,11 +1172,15 @@
         <Style TargetType="{x:Type ListBox}" x:Key="DarkListBox">
             <Setter Property="ItemContainerStyle" Value="{StaticResource DarkListBoxItem}" />
             <Setter Property="Margin" Value="3,2" />
-            <Setter Property="FontSize" Value="14" />
-            <Setter Property="Background" Value="#121212" />
+            <Setter Property="FontFamily" Value="{StaticResource BaseFont}" />
+            <Setter Property="FontSize" Value="13.5" />
+            <Setter Property="Background" Value="{StaticResource DarkBackground}" />
+            <Setter Property="BorderThickness" Value="0" />
             <Setter Property="Foreground" Value="#EEEEEE" />
             <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Auto" />
             <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Auto" />
+            <Setter Property="VirtualizingPanel.IsVirtualizing" Value="True" />
+            <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling" />
         </Style>
         <!--#endregion-->
     </Application.Resources>

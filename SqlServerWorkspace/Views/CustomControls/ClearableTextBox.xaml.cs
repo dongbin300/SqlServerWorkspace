@@ -25,6 +25,18 @@ namespace SqlServerWorkspace.Views.CustomControls
 			set => SetValue(TextProperty, value);
 		}
 
+		public static readonly DependencyProperty PlaceholderProperty =
+			DependencyProperty.Register(nameof(Placeholder), typeof(string), typeof(ClearableTextBox), new PropertyMetadata(string.Empty));
+
+		/// <summary>
+		/// 비어 있을 때 흐리게 보이는 안내 문구.
+		/// </summary>
+		public string Placeholder
+		{
+			get => (string)GetValue(PlaceholderProperty);
+			set => SetValue(PlaceholderProperty, value);
+		}
+
 		private static void OnTextChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
 		{
 			if (d is ClearableTextBox clearableTextBox && clearableTextBox.TextBoxPart != null)
@@ -35,9 +47,9 @@ namespace SqlServerWorkspace.Views.CustomControls
 
 		private void TextBoxPart_TextChanged(object sender, TextChangedEventArgs e)
 		{
-			ClearButton.Visibility = string.IsNullOrEmpty(TextBoxPart.Text)
-				? Visibility.Collapsed
-				: Visibility.Visible;
+			var isEmpty = string.IsNullOrEmpty(TextBoxPart.Text);
+			ClearButton.Visibility = isEmpty ? Visibility.Collapsed : Visibility.Visible;
+			PlaceholderText.Visibility = isEmpty ? Visibility.Visible : Visibility.Collapsed;
 
 			Text = TextBoxPart.Text;
 		}

@@ -399,4 +399,5 @@ FodyWeavers.xsd
 
 #claude
 .claude/
+CLAUDE.md
 *.counter

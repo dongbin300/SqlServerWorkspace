@@ -2,7 +2,7 @@
 
 	<PropertyGroup>
 		<OutputType>WinExe</OutputType>
-		<TargetFramework>net10.0-windows7.0</TargetFramework>
+		<TargetFramework>net11.0-windows7.0</TargetFramework>
 		<Nullable>enable</Nullable>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<UseWPF>true</UseWPF>
@@ -18,6 +18,7 @@
 	<ItemGroup>
 	  <None Remove="Resources\Icons\ssw.png" />
 	  <None Remove="Resources\monaco.html" />
+	  <None Remove="Resources\monaco\**" />
 	</ItemGroup>
 
 	<ItemGroup>
@@ -30,6 +31,10 @@
 	  <Content Include="Resources\monaco.html">
 	    <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 	  </Content>
+	  <!-- Monaco 편집기(monaco-editor 0.30.1, SQL에 필요한 파일만). 예전에는 탭을 열 때마다 CDN에서 받아, 인터넷이 느리거나 막힌 곳에서는 에디터가 늦게 뜨거나 뜨지 않았다. -->
+	  <Content Include="Resources\monaco\**">
+	    <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+	  </Content>
 	</ItemGroup>
 
 	<ItemGroup>
@@ -37,6 +42,11 @@
 	  <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3650.58" />
 	  <PackageReference Include="ML592.AvalonDock" Version="4.72.1" />
 	  <PackageReference Include="ML592.AvalonDock.Themes.VS2022" Version="4.72.1" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<!-- XAML x:Name 필드와 내부 헬퍼를 테스트에서 직접 검증한다 -->
+		<InternalsVisibleTo Include="SqlServerWorkspace.Tests" />
 	</ItemGroup>
 
 	<ItemGroup>

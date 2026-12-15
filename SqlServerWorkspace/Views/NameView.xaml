@@ -5,27 +5,26 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:local="clr-namespace:SqlServerWorkspace.Views"
         mc:Ignorable="d"
-        Title="Name" Height="120" Width="450" WindowStartupLocation="CenterOwner" Loaded="Window_Loaded">
-    
-    <Grid Background="{StaticResource DarkBackground}">
+        Title="Name" Width="460" SizeToContent="Height" ResizeMode="NoResize" WindowStartupLocation="CenterOwner"
+        Background="{StaticResource DarkBackground}" Loaded="Window_Loaded">
+
+    <Grid Margin="18,16,18,14">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
         <Grid.RowDefinitions>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="33"/>
+            <RowDefinition Height="34"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <Grid Grid.Row="0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="100"/>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
+        <TextBlock Style="{StaticResource DialogLabel}" Text="Name"/>
+        <!-- Enter는 NameTextBox_KeyDown이 처리한다(OK 버튼을 IsDefault로 두면 두 번 눌린다) -->
+        <TextBox Grid.Column="1" x:Name="NameTextBox" Margin="0,4" KeyDown="NameTextBox_KeyDown"/>
 
-            <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" Margin="5">Name</TextBlock>
-            <TextBox Grid.Column="1" x:Name="NameTextBox" Margin="10" KeyDown="NameTextBox_KeyDown"></TextBox>
-        </Grid>
-
-        <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Center">
-            <Button x:Name="OkButton" Width="100" Click="OkButton_Click">OK</Button>
-            <Button x:Name="CancelButton" Width="100" Click="CancelButton_Click">Cancel</Button>
+        <StackPanel Grid.Row="1" Grid.ColumnSpan="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+            <Button x:Name="OkButton" Width="96" Style="{StaticResource PrimaryButton}" Click="OkButton_Click">OK</Button>
+            <Button x:Name="CancelButton" Width="96" IsCancel="True" Click="CancelButton_Click">Cancel</Button>
         </StackPanel>
     </Grid>
 </Window>

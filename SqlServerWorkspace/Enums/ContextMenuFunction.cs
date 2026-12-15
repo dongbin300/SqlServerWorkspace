@@ -1,4 +1,4 @@
-﻿namespace SqlServerWorkspace.Enums
+namespace SqlServerWorkspace.Enums
 {
 	public enum ContextMenuFunction
 	{
@@ -11,5 +11,9 @@
 		NewTable,
 		Edit,
 		Copy,
+		New,
+		Open,
+		EditConnection,
+		RemoveConnection,
 	}
 }

@@ -4,44 +4,43 @@
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         mc:Ignorable="d"
-        Title="Connect" Height="240" Width="400" WindowStartupLocation="CenterOwner">
-    <Grid Background="{StaticResource DarkBackground}">
+        Title="Connect" Width="460" SizeToContent="Height" ResizeMode="NoResize" WindowStartupLocation="CenterOwner"
+        Background="{StaticResource DarkBackground}">
+    <!-- 왼쪽 흐린 이름 + 오른쪽 입력란. 예전에는 이름 칸 전체가 밝은 보라 바탕에 흰 글자라 읽기 어려웠다. -->
+    <Grid Margin="18,16,18,14">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="120"/>
+            <ColumnDefinition Width="110"/>
             <ColumnDefinition Width="*"/>
         </Grid.ColumnDefinitions>
         <Grid.RowDefinitions>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="*"/>
+            <RowDefinition Height="34"/>
+            <RowDefinition Height="34"/>
+            <RowDefinition Height="34"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="34"/>
+            <RowDefinition Height="34"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <Rectangle Grid.Row="0" Fill="{StaticResource SswColor}"/>
-        <Rectangle Grid.Row="1" Fill="{StaticResource SswColor}"/>
-        <Rectangle Grid.Row="2" Fill="{StaticResource SswColor}"/>
-        <Rectangle Grid.Row="3" Fill="{StaticResource SswColor}"/>
-        <Rectangle Grid.Row="4" Fill="{StaticResource SswColor}"/>
-        <TextBlock Grid.Row="0">Server</TextBlock>
-        <TextBlock Grid.Row="1">Authentication</TextBlock>
-        <TextBlock Grid.Row="2">Database</TextBlock>
-        <TextBlock Grid.Row="3">User</TextBlock>
-        <TextBlock Grid.Row="4">Password</TextBlock>
-        <TextBox Grid.Row="0" Grid.Column="1" x:Name="ServerTextBox"/>
-        <ComboBox Grid.Row="1" Grid.Column="1" x:Name="AuthenticationComboBox" SelectionChanged="AuthenticationComboBox_SelectionChanged">
+        <TextBlock Grid.Row="0" Style="{StaticResource DialogLabel}" Text="Server"/>
+        <TextBlock Grid.Row="1" Style="{StaticResource DialogLabel}" Text="Authentication"/>
+        <TextBlock Grid.Row="2" Style="{StaticResource DialogLabel}" Text="Database"/>
+        <TextBlock Grid.Row="4" Style="{StaticResource DialogLabel}" Text="User"/>
+        <TextBlock Grid.Row="5" Style="{StaticResource DialogLabel}" Text="Password"/>
+
+        <TextBox Grid.Row="0" Grid.Column="1" x:Name="ServerTextBox" Margin="0,4"/>
+        <ComboBox Grid.Row="1" Grid.Column="1" x:Name="AuthenticationComboBox" Margin="0,4" SelectionChanged="AuthenticationComboBox_SelectionChanged">
             <ComboBoxItem>SQL Server Authentication</ComboBoxItem>
             <ComboBoxItem>Windows Authentication</ComboBoxItem>
         </ComboBox>
-        <TextBox Grid.Row="2" Grid.Column="1" x:Name="DatabaseTextBox"/>
-        <TextBox Grid.Row="3" Grid.Column="1" x:Name="UserTextBox"/>
-        <PasswordBox Grid.Row="4" Grid.Column="1" x:Name="PasswordTextBox"/>
+        <TextBox Grid.Row="2" Grid.Column="1" x:Name="DatabaseTextBox" Margin="0,4" ToolTip="비우면 서버의 데이터베이스를 모두 보여줍니다. 여러 개는 쉼표(,)로 구분합니다."/>
+        <TextBlock Grid.Row="3" Grid.Column="1" Style="{StaticResource DialogHint}" Text="비우면 서버의 데이터베이스를 모두, 쉼표(,)로 여러 개를 적으면 그것만 보여 줍니다."/>
+        <TextBox Grid.Row="4" Grid.Column="1" x:Name="UserTextBox" Margin="0,4"/>
+        <PasswordBox Grid.Row="5" Grid.Column="1" x:Name="PasswordTextBox" Margin="0,4"/>
 
-        <StackPanel Orientation="Horizontal" Grid.Row="6" Grid.ColumnSpan="2" HorizontalAlignment="Center">
-            <Button x:Name="OkButton" Width="100" Click="OkButton_Click">OK</Button>
-            <Button x:Name="CancelButton" Width="100" Click="CancelButton_Click">Cancel</Button>
+        <StackPanel Grid.Row="6" Grid.ColumnSpan="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+            <Button x:Name="OkButton" Width="96" Style="{StaticResource PrimaryButton}" IsDefault="True" Click="OkButton_Click">OK</Button>
+            <Button x:Name="CancelButton" Width="96" IsCancel="True" Click="CancelButton_Click">Cancel</Button>
         </StackPanel>
     </Grid>
 </Window>

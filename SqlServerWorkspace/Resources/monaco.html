@@ -4,7 +4,8 @@
 <head>
     <meta charset="UTF-8">
     <title>Monaco Editor in WebView2</title>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.30.1/min/vs/loader.js"></script>
+    <!-- Monaco는 앱과 같이 배포한다(Resources/monaco). WebView2가 Resources 폴더를 가상 호스트로 열어 이 페이지를 띄운다. -->
+    <script src="monaco/vs/loader.js"></script>
     <style>
         html,
         body,
@@ -23,9 +24,13 @@
             if (event.key === 'F5') {
                 event.preventDefault();
             }
+            // Ctrl+S는 호스트(WPF)에서 저장으로 처리한다. 브라우저 기본 동작(페이지 저장)만 막는다.
+            if (event.ctrlKey && (event.key === 's' || event.key === 'S')) {
+                event.preventDefault();
+            }
         });
 
-        require.config({ paths: { 'vs': 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.30.1/min/vs' } });
+        require.config({ paths: { 'vs': 'monaco/vs' } });
         require(['vs/editor/editor.main'], function () {
             monaco.languages.register({
                 id: 'sql',
@@ -63,7 +68,11 @@
                 fontFamily: 'Consolas, 맑은 고딕, monospace',
                 letterSpacing: -0.6,
                 wordWrap: "on",
-                quickSuggestions: { other: true, comments: true, strings: true }
+                // 주석/문자열 안에서까지 목록을 띄우면 입력할 때마다 제안 계산이 돌아 느려진다.
+                quickSuggestions: { other: true, comments: false, strings: false },
+                // 기본값(prompt)은 U+2028 같은 줄 구분자가 있으면 브라우저 confirm 창을 띄워 스크립트 실행 전체를 막는다.
+                // (C#의 ExecuteScriptAsync가 응답을 못 받아 저장/실행이 멈췄다) 'auto'는 본문을 몰래 바꾸므로 'off'로 그대로 둔다.
+                unusualLineTerminators: 'off'
             });
 
             window.onresize = () => {
@@ -79,22 +88,14 @@
                 editor.layout();
             };
 
+            // C#(WebViewManager)은 텍스트를 JSON 문자열 리터럴로 넘긴다. 여기서는 줄 바꿈만 LF로 맞춘다.
+            // 예전처럼 '\\n' 두 글자를 줄 바꿈으로 바꾸면 본문의 역슬래시-n(예: 'C:\new')이 깨진다.
             window.setEditorText = function (text) {
-                // 줄 바꿈 문자 정규화: JavaScript에서도 일관되게 처리
-                text = text.replace(/\\n/g, '\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-                editor.setValue(text);
+                editor.setValue(String(text).replace(/\r\n?/g, '\n'));
             };
 
             window.getEditorText = function () {
                 return editor.getValue();
-            };
-
-            window.appendEditorText = function (text) {
-                // 줄 바꿈 문자 정규화: JavaScript에서도 일관되게 처리
-                text = text.replace(/\\n/g, '\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-                var currentText = editor.getValue();
-                var newText = currentText + text;
-                editor.setValue(newText);
             };
 
             window.getSelectedText = function () {
@@ -105,10 +106,79 @@
             };
 
             // 자동완성 {
-            let autocompleteItems = [];
+            // 개체 이름은 종류별 이름 배열로만 받는다({ t: 테이블, v: 뷰, f: 함수, p: 프로시저 }).
+            // 예전에는 이름마다 제안 객체를 만들어 통째로 넘기고(수만 개면 수 MB) 키를 누를 때마다 전부 Monaco에 돌려줘서,
+            // 개체가 많은 DB에서는 입력할 때마다 제안 계산 때문에 에디터가 버벅였다.
+            const kinds = monaco.languages.CompletionItemKind;
+            const maxSuggestions = 200;
+            let autocompleteIndex = [];
 
-            window.setAutocompleteData = function (jsonData) {
-                autocompleteItems = JSON.parse(jsonData);
+            // C#은 JSON을 객체 리터럴로 그대로 넘긴다. 문자열로 오면 파싱한다.
+            window.setAutocompleteData = function (data) {
+                const value = typeof data === 'string' ? JSON.parse(data) : (data || {});
+                const index = [];
+                const add = (names, kind, suffix, detail) => {
+                    for (const name of (names || [])) {
+                        // 표시 이름은 dbo면 이름만, 다른 스키마면 schema.name(대괄호로 감싼 이름 포함)이다.
+                        const dot = name.lastIndexOf('.');
+                        const hasSchema = dot > 0 && name[0] !== '[';
+                        index.push({
+                            label: name,
+                            lower: name.toLowerCase(),
+                            schema: hasSchema ? name.substring(0, dot).toLowerCase() : 'dbo',
+                            shortName: hasSchema ? name.substring(dot + 1) : name,
+                            kind: kind,
+                            suffix: suffix,
+                            detail: detail
+                        });
+                    }
+                };
+                add(value.t, kinds.Struct, '', 'table');
+                add(value.v, kinds.Interface, '', 'view');
+                add(value.f, kinds.Function, '()', 'function');
+                add(value.p, kinds.Event, '', 'procedure');
+                autocompleteIndex = index;
+            };
+
+            window.getAutocompleteCount = function () {
+                return autocompleteIndex.length;
+            };
+
+            // 지금 입력 중인 낱말로 개체 이름을 미리 거른다(앞부분이 같은 이름 먼저, 최대 maxSuggestions개).
+            // 'sales.'처럼 스키마를 적었으면 그 스키마의 개체만, 이름만 넣는다.
+            window.findCompletions = function (prefix, schema) {
+                const lowerPrefix = (prefix || '').toLowerCase();
+                const lowerSchema = schema ? schema.replace(/^\[|\]$/g, '').toLowerCase() : null;
+                if (lowerPrefix.length === 0 && lowerSchema === null) {
+                    return [];
+                }
+
+                const starts = [];
+                const contains = [];
+                for (const item of autocompleteIndex) {
+                    if (lowerSchema !== null && item.schema !== lowerSchema) {
+                        continue;
+                    }
+
+                    const target = lowerSchema !== null ? item.shortName.toLowerCase() : item.lower;
+                    const at = target.indexOf(lowerPrefix);
+                    if (at === 0) {
+                        starts.push(item);
+                        if (starts.length >= maxSuggestions) {
+                            break;
+                        }
+                    } else if (at > 0 && contains.length < maxSuggestions) {
+                        contains.push(item);
+                    }
+                }
+
+                return starts.concat(contains).slice(0, maxSuggestions).map((item, i) => ({
+                    label: lowerSchema !== null ? item.shortName : item.label,
+                    kind: item.kind,
+                    detail: item.detail,
+                    insertText: (lowerSchema !== null ? item.shortName : item.label) + item.suffix,
+                    sortText: String(i).padStart(4, '0')
+                }));
             };
 
             const snippetItems = [
@@ -164,14 +234,37 @@
             ];
 
             monaco.languages.registerCompletionItemProvider('sql', {
+                triggerCharacters: ['.'],
                 provideCompletionItems: function (model, position) {
-                    return {
-                        suggestions: [...autocompleteItems, ...snippetItems]
+                    const word = model.getWordUntilPosition(position);
+                    const range = {
+                        startLineNumber: position.lineNumber,
+                        endLineNumber: position.lineNumber,
+                        startColumn: word.startColumn,
+                        endColumn: word.endColumn
                     };
+
+                    // 낱말 바로 앞이 'schema.'이면 그 스키마로 거른다.
+                    const before = model.getLineContent(position.lineNumber).substring(0, word.startColumn - 1);
+                    const qualifier = /([A-Za-z0-9_#@$]+|\[[^\]]+\])\.$/.exec(before);
+
+                    const suggestions = window.findCompletions(word.word, qualifier ? qualifier[1] : null)
+                        .map(item => Object.assign(item, { range: range }));
+
+                    if (!qualifier) {
+                        for (const snippet of snippetItems) {
+                            suggestions.push(Object.assign({}, snippet, { range: range }));
+                        }
+                    }
+
+                    // 낱말이 길어질 때마다 다시 묻게 해서 거른 목록이 늘 맞게 한다.
+                    return { suggestions: suggestions, incomplete: true };
                 }
             });
             // } 자동완성
 
+            // C#은 이 값이 true가 된 뒤에만 에디터 함수를 부른다(WebViewManager.WaitForEditorReadyAsync).
+            window.editorReady = true;
         });
     </script>
 </body>

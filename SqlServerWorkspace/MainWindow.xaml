@@ -10,71 +10,83 @@
         xmlns:custom="clr-namespace:SqlServerWorkspace.Views.CustomControls"
         mc:Ignorable="d"
         Title="SQL Server Workspace" Height="800" Width="1200"
+        Background="{StaticResource DarkBackground}" UseLayoutRounding="True"
         Icon="/Resources/Icons/ssw.png"
-        PreviewKeyDown="Window_PreviewKeyDown">
+        PreviewKeyDown="Window_PreviewKeyDown" Closing="Window_Closing">
     <Window.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
                 <ResourceDictionary Source="/AvalonDock.Themes.VS2022;component/DarkBrushs.xaml" />
             </ResourceDictionary.MergedDictionaries>
 
-            <!-- DataTemplate for TreeNode -->
-            <HierarchicalDataTemplate DataType="{x:Type DataModel:TreeNode}" ItemsSource="{Binding Children}">
-                <StackPanel Orientation="Horizontal">
-                    <Path Data="{Binding SvgData}" Width="20" Height="20" StrokeThickness="1" Stretch="Uniform" Margin="0,0,3,0"
-                      Stroke="{Binding SvgColor, Converter={StaticResource StringToBrushConverter}}"
-                      Fill="{Binding SvgColor, Converter={StaticResource StringToBrushConverter}}"/>
-                    <TextBlock Text="{Binding Name}" Style="{StaticResource TreeViewText}"/>
-                </StackPanel>
-            </HierarchicalDataTemplate>
-
             <!-- Style for TreeViewItem -->
             <Style x:Key="DatabaseTreeViewItem" TargetType="{x:Type TreeViewItem}">
                 <Setter Property="Tag" Value="{Binding Path}"/>
                 <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
+                <!-- 코드에서 노드를 선택(이름변경/복제 후 새 노드 선택 등)할 수 있게 모델과 묶는다 -->
+                <Setter Property="IsSelected" Value="{Binding IsSelected, Mode=TwoWay}" />
+                <!-- 키워드 필터는 트리를 복제하지 않고 각 목록의 컬렉션 뷰를 거른다(MainWindow.Refresh). 숨긴 노드는 목록에 없으므로 Visibility는 쓰지 않는다 -->
+                <!-- 화면 낭독기/UI 자동화에서 항목 이름이 형식 이름(TreeNode) 대신 노드 이름으로 보이게 한다 -->
+                <Setter Property="AutomationProperties.Name" Value="{Binding Name}" />
                 <Setter Property="Template">
                     <Setter.Value>
+                        <!-- WPF 기본 TreeViewItem 템플릿과 같은 골격(PART_Header + ItemsHost)이어야 계층 가상화가 머리글 높이를 제대로 잰다.
+                             예전 템플릿은 PART_Header가 없어 가상화 계산에 머리글 높이가 0으로 들어갔다. -->
                         <ControlTemplate TargetType="{x:Type TreeViewItem}">
-                            <StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition MinWidth="20" Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition />
+                                </Grid.RowDefinitions>
+                                <!-- 아직 읽지 않은 노드도 펼칠 수 있다는 것을 보여주기 위해 CanExpand(모델)로 화살표를 띄운다 -->
+                                <ToggleButton x:Name="Expander"
+                                              Grid.Column="0"
+                                              Focusable="False"
+                                              ClickMode="Press"
+                                              Visibility="{Binding CanExpand, Converter={StaticResource btv}}"
+                                              IsChecked="{Binding Path=IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+                                    <ToggleButton.Template>
+                                        <ControlTemplate TargetType="ToggleButton">
+                                            <Border Background="Transparent">
+                                                <ContentPresenter />
+                                            </Border>
+                                        </ControlTemplate>
+                                    </ToggleButton.Template>
+                                    <ToggleButton.Content>
+                                        <Path Name="ExpandCollapseImage" Width="16" Height="16" Data="" Stroke="{StaticResource DarkForeground}" StrokeThickness="1"/>
+                                    </ToggleButton.Content>
+                                </ToggleButton>
                                 <Border Name="Bd"
-                                    Background="{TemplateBinding Background}"
-                                    BorderBrush="{TemplateBinding BorderBrush}"
-                                    BorderThickness="{TemplateBinding BorderThickness}"
-                                    Padding="{TemplateBinding Padding}"
-                                    MouseLeftButtonDown="Border_MouseLeftButtonDown">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <ToggleButton Name="Expander" 
-                                                  Grid.Column="0"
-                                                  Style="{StaticResource {x:Static ToolBar.ToggleButtonStyleKey}}"
-                                                  IsChecked="{Binding Path=IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
-                                            <ToggleButton.Template>
-                                                <ControlTemplate TargetType="ToggleButton">
-                                                    <ContentPresenter />
-                                                </ControlTemplate>
-                                            </ToggleButton.Template>
-                                            <ToggleButton.Content>
-                                                <Path Name="ExpandCollapseImage" Width="16" Height="16" Data="" Stroke="{StaticResource DarkForeground}" StrokeThickness="1"/>
-                                            </ToggleButton.Content>
-                                        </ToggleButton>
-                                        <ContentPresenter x:Name="HeaderContent" Grid.Column="1" ContentSource="Header" Height="22" />
-                                    </Grid>
+                                        Grid.Column="1"
+                                        Background="{TemplateBinding Background}"
+                                        BorderBrush="{TemplateBinding BorderBrush}"
+                                        BorderThickness="{TemplateBinding BorderThickness}"
+                                        CornerRadius="3"
+                                        Padding="3,0,8,0"
+                                        MouseLeftButtonDown="TreeItemBorder_MouseLeftButtonDown">
+                                    <ContentPresenter x:Name="PART_Header" ContentSource="Header" Height="24" HorizontalAlignment="Left" />
                                 </Border>
-                                <ItemsPresenter Visibility="{Binding Path=IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Converter={StaticResource btv}}"
-                                            Margin="20,0,0,0" />
-                            </StackPanel>
+                                <ItemsPresenter x:Name="ItemsHost" Grid.Row="1" Grid.Column="1" />
+                            </Grid>
                             <ControlTemplate.Triggers>
                                 <Trigger Property="IsExpanded" Value="true">
                                     <Setter TargetName="ExpandCollapseImage" Property="Data" Value="M7.976 10.072l4.357-4.357.62.618L8.284 11h-.618L3 6.333l.619-.618 4.357 4.357z" />
                                 </Trigger>
                                 <Trigger Property="IsExpanded" Value="false">
                                     <Setter TargetName="ExpandCollapseImage" Property="Data" Value="M10.072 8.024L5.715 3.667l.618-.62L11 7.716v.618L6.333 13l-.618-.619 4.357-4.357z" />
+                                    <Setter TargetName="ItemsHost" Property="Visibility" Value="Collapsed" />
                                 </Trigger>
-                                <Trigger Property="HasItems" Value="false">
-                                    <Setter TargetName="Expander" Property="Visibility" Value="Hidden" />
+                                <!-- 마우스가 올라간 줄은 배경만 바꾼다. 예전에는 글자를 굵게 바꿔 폭이 달라지면서 줄마다 레이아웃을 다시 계산했다 -->
+                                <Trigger SourceName="Bd" Property="IsMouseOver" Value="true">
+                                    <Setter TargetName="Bd" Property="Background" Value="{StaticResource HoverBackground}" />
+                                </Trigger>
+                                <!-- 예전에는 선택 표시가 없어 F2/Del/Ctrl+D가 어느 노드에 걸리는지 보이지 않았다 -->
+                                <Trigger Property="IsSelected" Value="true">
+                                    <Setter TargetName="Bd" Property="Background" Value="{StaticResource SelectedBackground}" />
                                 </Trigger>
                             </ControlTemplate.Triggers>
                         </ControlTemplate>
@@ -88,7 +100,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="26"/>
             <RowDefinition Height="*"/>
-            <!--<RowDefinition Height="40"/>-->
+            <RowDefinition Height="24"/>
         </Grid.RowDefinitions>
 
         <!-- MENU -->
@@ -128,7 +140,7 @@
                                         <TextBlock Foreground="#eee" Grid.Column="1" Margin="15,0" VerticalAlignment="Center" x:Name="_txt" Text="{Binding Title,RelativeSource={RelativeSource TemplatedParent}}" />
                                         <Popup Placement="Bottom" x:Name="SubMenuPopup" AllowsTransparency="True"  Focusable="False" IsOpen="{TemplateBinding IsSubmenuOpen}" >
                                             <ScrollViewer ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                                                <Border Background="#888" Name="SubmenuBorder" BorderBrush="LightGray" BorderThickness="1" SnapsToDevicePixels="True"  >
+                                                <Border Background="{StaticResource PanelBackground}" Name="SubmenuBorder" BorderBrush="{StaticResource DarkBorder}" BorderThickness="1" Padding="0,2" SnapsToDevicePixels="True"  >
                                                     <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
                                                 </Border>
                                             </ScrollViewer>
@@ -152,23 +164,26 @@
                     <LayoutPanel Orientation="Horizontal">
                         <!-- 1. LEFT-SIDE DATABASE HIERARCHY TREE VIEW -->
                         <LayoutAnchorablePane x:Name="DatabasePane" DockWidth="300">
-                            <LayoutAnchorable Title="Object Explorer" Hiding="LayoutAnchorable_Hiding">
+                            <LayoutAnchorable Title="Object Explorer" ContentId="OBJECT_EXPLORER">
                                 <Grid>
                                     <Grid.RowDefinitions>
-                                        <RowDefinition Height="24"/>
+                                        <RowDefinition Height="32"/>
                                         <RowDefinition Height="Auto"/>
                                         <RowDefinition Height="*"/>
                                     </Grid.RowDefinitions>
 
-                                    <custom:ClearableTextBox x:Name="DatabaseTreeViewFilterTextBox" KeyDown="DatabaseTreeViewFilterTextBox_KeyDown" Margin="2"/>
+                                    <custom:ClearableTextBox x:Name="DatabaseTreeViewFilterTextBox" KeyDown="DatabaseTreeViewFilterTextBox_KeyDown" Margin="6,4,6,2"
+                                                             Placeholder="개체 이름 필터 · Enter로 추가 (;로 여러 개)"/>
                                     <!--<TextBox x:Name="DatabaseTreeViewFilterTextBox" KeyDown="DatabaseTreeViewFilterTextBox_KeyDown" Margin="2"/>-->
 
-                                    <!-- Keyword Cards Container -->
-                                    <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" MaxHeight="100" Margin="2,0">
+                                    <!-- 키워드 카드. 줄을 바꿔 쌓고 많으면 세로로 스크롤한다.
+                                         예전에는 가로 스크롤이라 WrapPanel이 끝없는 폭을 받아 줄을 바꾸지 않고 옆으로만 늘어났다. -->
+                                    <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" MaxHeight="100" Margin="4,0,4,2">
                                         <WrapPanel x:Name="KeywordCardsPanel" Orientation="Horizontal"/>
                                     </ScrollViewer>
 
-                                    <TreeView x:Name="DatabaseTreeView" Grid.Row="2" 
+                                    <!-- 읽기 전 지연 노드도 UI 자동화에 "펼칠 수 있음"으로 알리는 TreeView (LazyTreeView.cs) -->
+                                    <custom:LazyTreeView x:Name="DatabaseTreeView" Grid.Row="2"
                                               VirtualizingPanel.IsVirtualizing="True"
                                               VirtualizingPanel.VirtualizationMode="Recycling"
                                               VirtualizingPanel.IsVirtualizingWhenGrouping="True"
@@ -177,16 +192,25 @@
                                               Foreground="{StaticResource DarkForeground}" Background="{StaticResource DarkBackground}"
                                               ItemContainerStyle="{StaticResource DatabaseTreeViewItem}"
                                               ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto"
-                                              MouseRightButtonDown="DatabaseTreeView_MouseRightButtonDown" BorderThickness="0">
-                                        <TreeView.ItemTemplate>
+                                              MouseRightButtonDown="DatabaseTreeView_MouseRightButtonDown"
+                                              TreeViewItem.Expanded="DatabaseTreeView_Expanded"
+                                              SelectedItemChanged="DatabaseTreeView_SelectedItemChanged"
+                                              PreviewKeyDown="DatabaseTreeView_PreviewKeyDown" BorderThickness="0">
+                                        <custom:LazyTreeView.ItemTemplate>
+                                            <!-- 아이콘은 노드가 들고 있는 얼린 도형/브러시를 그대로 쓴다(컨테이너가 재사용될 때마다 경로 문자열을 다시 해석하지 않게) -->
                                             <HierarchicalDataTemplate DataType="{x:Type DataModel:TreeNode}" ItemsSource="{Binding Children}">
                                                 <StackPanel Orientation="Horizontal">
-                                                    <Path Data="{Binding SvgData}" Width="18" Height="18" StrokeThickness="0.01" Stretch="Uniform" Margin="0,0,3,0" Stroke="{Binding SvgColor, Converter={StaticResource StringToBrushConverter}}" Fill="{Binding SvgColor, Converter={StaticResource StringToBrushConverter}}" Cursor="" />
+                                                    <Path Data="{Binding IconGeometry}" Fill="{Binding IconBrush}" Width="15" Height="15" Stretch="Uniform" Margin="0,0,7,0" VerticalAlignment="Center" />
                                                     <TextBlock Name="HeaderContent" Text="{Binding Name}" Style="{StaticResource TreeViewText}"/>
+                                                    <!-- 목록 노드의 개체 수 -->
+                                                    <TextBlock Text="{Binding Badge}" Style="{StaticResource TreeViewBadge}"/>
+                                                    <!-- 서버에서 목록을 읽는 동안 표시 -->
+                                                    <TextBlock Text="읽는 중…" Style="{StaticResource TreeViewBadge}"
+                                                               Visibility="{Binding IsLoading, Converter={StaticResource btv}}"/>
                                                 </StackPanel>
                                             </HierarchicalDataTemplate>
-                                        </TreeView.ItemTemplate>
-                                    </TreeView>
+                                        </custom:LazyTreeView.ItemTemplate>
+                                    </custom:LazyTreeView>
                                 </Grid>
                             </LayoutAnchorable>
                         </LayoutAnchorablePane>
@@ -200,7 +224,7 @@
 
                             <!-- 3. STATUS PANEL -->
                             <LayoutAnchorablePane x:Name="StatusPanel" DockHeight="240">
-                                <LayoutAnchorable Title="Logs" Hiding="LayoutAnchorable_Hiding" ContentId="LOG">
+                                <LayoutAnchorable Title="Logs" ContentId="LOG">
                                     <Grid>
                                         <Grid.ContextMenu>
                                             <ContextMenu>
@@ -212,17 +236,17 @@
                                         <RichTextBox x:Name="StatusTextBlock" 
                                                      IsReadOnly="True"
                                                      VerticalScrollBarVisibility="Auto"
-                                                     HorizontalScrollBarVisibility="Auto"
+                                                     HorizontalScrollBarVisibility="Disabled"
                                                      FontFamily="{StaticResource BaseFont}"
                                                      FontSize="{StaticResource BaseFontSize}"
                                                      Foreground="{StaticResource DarkForeground}"
                                                      Background="{StaticResource DarkBackground}"
                                                      BorderThickness="0"
-                                                     Padding="5">
+                                                     Padding="8,6">
+                                            <!-- 폭을 고정하지 않아 패널 폭에 맞춰 줄을 바꾼다(예전에는 800px 고정이라 좁으면 가로로 밀렸다) -->
                                             <FlowDocument PagePadding="0" 
                                                           TextAlignment="Left" 
-                                                          PageWidth="800" 
-                                                          ColumnWidth="800">
+                                                          ColumnWidth="100000">
                                                 <Paragraph Margin="0" LineHeight="Auto"/>
                                             </FlowDocument>
                                         </RichTextBox>
@@ -234,5 +258,17 @@
                 </LayoutRoot>
             </DockingManager>
         </Grid>
+
+        <!-- 상태 표시줄: 실행 중인 작업과 걸린 시간(실행 중에는 색이 바뀐다), 활성 탭의 연결/DB -->
+        <Border Grid.Row="2" x:Name="StatusBarBorder" Background="{StaticResource PanelBackground}" BorderBrush="{StaticResource DarkBorder}" BorderThickness="0,1,0,0">
+            <Grid Margin="10,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="StatusBarText" Text="준비" Foreground="#D8D8D8" FontSize="12" HorizontalAlignment="Left" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Grid.Column="1" x:Name="StatusBarTarget" Foreground="{StaticResource MutedForeground}" FontSize="12" Margin="16,0,0,0" VerticalAlignment="Center"/>
+            </Grid>
+        </Border>
     </Grid>
 </Window>
